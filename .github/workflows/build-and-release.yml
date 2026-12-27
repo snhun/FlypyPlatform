@@ -1,0 +1,97 @@
+name: Release FlypyPlatform
+
+# 全手动触发：仅允许在 GitHub Actions 页面点击 "Run workflow" 执行，不监听 push / PR / 定时任务
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release 标签名（留空则自动生成，例如 v10.26.12-20261227）"
+        required: false
+        default: ""
+        type: string
+      source_zip:
+        description: "仓库根目录的源压缩包文件名"
+        required: true
+        default: '小鹤音形“鼠须管”for macOS.zip'
+        type: string
+      platforms:
+        description: "目标平台（all 或逗号分隔：weasel,trime,fcitx5-android,fcitx5-rime）"
+        required: true
+        default: "all"
+        type: string
+      enable_full_code:
+        description: "是否开启初学模式（自动启用 flypy_full.txt 全码字）"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "是否标记为 Pre-release"
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: "自定义附加发布说明（可选）"
+        required: false
+        default: ""
+        type: string
+
+# 最小权限原则：仅授予创建 Release 所需的 contents: write
+permissions:
+  contents: write
+
+# 防止短时间内误点两次手动触发导致同一 Release 并发冲突
+concurrency:
+  group: flypy-platform-release-${{ inputs.tag_name || 'auto' }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run unit & end-to-end verification tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Convert, verify, and package cross-platform Rime bundles
+        id: build
+        env:
+          SOURCE_ZIP: ${{ inputs.source_zip }}
+          PLATFORMS: ${{ inputs.platforms }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          ENABLE_FULL_CODE: ${{ inputs.enable_full_code }}
+        run: |
+          ARGS=(
+            --source "$SOURCE_ZIP"
+            --output dist
+            --platforms "$PLATFORMS"
+            --tag "$TAG_NAME"
+            --release-notes "$RELEASE_NOTES"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ "$ENABLE_FULL_CODE" = "true" ]; then
+            ARGS+=(--enable-full-code)
+          fi
+          python3 scripts/convert.py "${ARGS[@]}"
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.build.outputs.tag }}
+          name: ${{ steps.build.outputs.release_name }}
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ inputs.prerelease }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/flypy-rime-*.zip
+            dist/SHA256SUMS.txt
