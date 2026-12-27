@@ -48,6 +48,10 @@ jobs:
   build-and-release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # 统一 UTF-8，避免中文文件名在不同 locale 的 runner 上出意外
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
 
     steps:
       - name: Checkout repository
@@ -70,6 +74,7 @@ jobs:
           RELEASE_NOTES: ${{ inputs.release_notes }}
           ENABLE_FULL_CODE: ${{ inputs.enable_full_code }}
         run: |
+          set -euo pipefail
           ARGS=(
             --source "$SOURCE_ZIP"
             --output dist
@@ -83,6 +88,7 @@ jobs:
           fi
           python3 scripts/convert.py "${ARGS[@]}"
           ls -lh dist/
+          cat dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

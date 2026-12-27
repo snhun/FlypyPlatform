@@ -1,5 +1,18 @@
+# Build output
 dist/
+release/
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Editor & OS noise
 .DS_Store
 Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
