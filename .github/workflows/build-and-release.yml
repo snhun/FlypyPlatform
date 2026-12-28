@@ -35,19 +35,21 @@ on:
         default: ""
         type: string
 
-# 最小权限原则：仅授予创建 Release 所需的 contents: write
+# 最小权限原则：工作流默认只读，仅在发布 job 授予写权限
 permissions:
-  contents: write
+  contents: read
 
-# 防止短时间内误点两次手动触发导致同一 Release 并发冲突
+# 自动标签留空时也无法用输入值区分并发，统一串行发布避免互相覆盖资产
 concurrency:
-  group: flypy-platform-release-${{ inputs.tag_name || 'auto' }}
+  group: flypy-platform-release
   cancel-in-progress: false
 
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     env:
       # 统一 UTF-8，避免中文文件名在不同 locale 的 runner 上出意外
       PYTHONUTF8: "1"
@@ -101,3 +103,4 @@ jobs:
           files: |
             dist/flypy-rime-*.zip
             dist/SHA256SUMS.txt
+          overwrite_files: true

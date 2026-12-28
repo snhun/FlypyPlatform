@@ -21,13 +21,24 @@ Rime 只有两层：
 ③ 给目标前端写最小 `*.custom.yaml` 补丁（Weasel 另移植 `metro` 配色 + 修 Lua 反斜杠路径）。
 
 > 费曼自检：删掉 `build/*.bin` 为什么打不出字？因为小鹤没有明文词表——这三个 .bin 就是字典。
-> `*.custom.yaml` 是贴在原书上的「便签纸」(patch)，只覆盖差异；「初学模式」= 把 `flypy_full全码字.txt` 改名为
-> `flypy_full.txt`（`flypy.schema.yaml` 的 `user_dict: flypy_full` 随之生效）。
+> `*.custom.yaml` 是贴在原书上的「便签纸」(patch)，只覆盖差异；补丁只写叶子路径，不整体替换
+> `schema_list` 或 `key_binder/bindings`，避免抹掉用户已有方案或截断默认快捷键。「初学模式」会把全码字写入
+> `flypy_full.txt`（`user_dict: flypy_full` 随之生效）；「熟手模式」则写入带注释头的空白占位 `flypy_full.txt`，
+> 既消除 `stabledb 'flypy_full' does not exist` 告警，也避免先装初学包再覆盖熟手包时旧全码字残留。
+
+## 已做的运行时修复与兼容处理
+
+- 保留预编译 `build/flypy.{prism,reverse,table}.bin`，真实 `librime 1.16.1` 可直接加载复用，无需重编主码表。
+- 修复源包 `flypy_sys.txt` 第 7185 行丢失的全角单引号词条（`＇\tofbd\t69`），保留合法的 `U+3000` 全角空格词条。
+- 修复 `calculator_translator.lua` 在输入未完成的算式（如 `=1+`）时 `load(...)()` 调用 nil 报错的问题，并统一 LF 换行。
+- 修正 Linux / fcitx5-android 的 `distribution_code_name` 为前端实际使用的 `fcitx-rime`。
+- ZIP 文件名兼容 UTF-8 标志、`0x7075` Unicode Path 额外字段和 cp437 乱码；拒绝加密条目、符号链接与 Zip-Slip 路径。
+- 输出 ZIP 使用同目录唯一临时文件原子替换，所有阶段 I/O 失败均以一行 `ERROR` 退出，不泄露半截临时文件或 traceback。
 
 ## 快速开始
 
 ```bash
-python3 -m unittest discover -s tests -v    # 25 tests，零第三方依赖（Python 3.11+）
+python3 -m unittest discover -s tests -v    # 零第三方依赖（Python 3.11+）
 python3 scripts/convert.py --platforms all    # 生成 4 个平台包到 dist/
 python3 scripts/convert.py --list-platforms   # 查看平台与产物名
 ```
@@ -57,7 +68,7 @@ ZIP 固定排序 / 时间戳（2026-01-01）/ 权限 0644 / `create_system=3`：
 ## 仓库结构
 
 - `scripts/convert.py` — 核心转换器（第一性原理注释）
-- `tests/test_convert.py` — 单元测试 + 端到端可复现性回归（25 项）
+- `tests/test_convert.py` — 单元测试 + 端到端可复现性回归
 - `.github/workflows/build-and-release.yml` — 全手动 Release 工作流
 - `小鹤音形“鼠须管”for macOS.zip` — 源配置包
 - `LICENSE` — MIT

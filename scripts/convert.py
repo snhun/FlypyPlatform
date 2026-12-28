@@ -51,15 +51,18 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-PROGRAM_VERSION = "2.0.0"
+PROGRAM_VERSION = "2.1.0"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE_ZIP = "小鹤音形“鼠须管”for macOS.zip"
@@ -104,6 +107,20 @@ REQUIRED_CORE_FILES: Tuple[str, ...] = (
 # 防 zip 炸弹的硬上限：正常源包只有 25 条目录项 / ~6.1 MiB 未压缩，余量非常充足
 MAX_ZIP_ENTRIES = 10_000
 MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+
+# flypy.schema.yaml 的 stabledb 词表引用了 flypy_full；熟手模式用仅含注释头的占位文件，
+# 既消除 librime "stabledb 'flypy_full' does not exist" 告警，又能在覆盖安装时干净关闭初学模式。
+FULL_CODE_PLACEHOLDER = (
+    "# coding: utf-8\n"
+    "# 熟手模式：全码字未启用（本文件为占位词库，避免覆盖安装后残留初学模式词条）。\n"
+    "# 如需启用全码字，请使用 --enable-full-code 生成的配置包，或把 flypy_full全码字.txt 内容复制到本文件后重新部署。\n"
+)
+USER_DICT_TXT_FILES = (
+    "flypy_top.txt",
+    "flypy_sys.txt",
+    "flypy_user.txt",
+    "flypy_full全码字.txt",
+)
 
 # 小鹤默认 metro 配色兜底值（Rime 使用 24 位 BGR 十六进制，而非 RGB）
 DEFAULT_METRO_COLORS: Dict[str, str] = {
@@ -184,7 +201,7 @@ PLATFORM_SPECS: Dict[str, PlatformSpec] = {
         frontend_name="fcitx5-android (小企鹅 Android 版)",
         repo_url="https://github.com/fcitx5-android/fcitx5-android",
         output_filename="flypy-rime-android-fcitx5.zip",
-        distribution_code_name="fcitx5-rime",
+        distribution_code_name="fcitx-rime",
         is_mobile=True,
         default_user_dir="/sdcard/Android/data/org.fcitx.fcitx5.android/files/data/rime",
     ),
@@ -194,7 +211,7 @@ PLATFORM_SPECS: Dict[str, PlatformSpec] = {
         frontend_name="fcitx5-rime (小企鹅 Linux 版)",
         repo_url="https://github.com/fcitx/fcitx5-rime",
         output_filename="flypy-rime-linux-fcitx5.zip",
-        distribution_code_name="fcitx5-rime",
+        distribution_code_name="fcitx-rime",
         is_mobile=False,
         default_user_dir="~/.local/share/fcitx5/rime",
     ),
@@ -227,22 +244,18 @@ def decode_zip_filename(info: zipfile.ZipInfo) -> str:
     这时 zipfile 会按 cp437 把原始字节解成乱码；我们要把它还原回来。
 
     但还有另一种情况（Python 3.14 会走到）：压缩包带了 Info-ZIP 的
-    「Unicode Path Extra Field (0x7075)」，zipfile 已经帮你把子目录里的中文名修好了
-    （此时 info.filename != info.orig_filename，且含中文、无法再编码回 cp437）。
-    原来的实现无条件 info.filename.encode("cp437")，在这里直接抛 UnicodeEncodeError。
+    「Unicode Path Extra Field (0x7075)」，zipfile 已经把中文名修好，此时无法再编码回 cp437。
+    注意不能仅凭 filename != orig_filename 判断 0x7075：Windows 上 zipfile 会把反斜杠
+    替换成正斜杠导致两者不等，但文件名仍是 cp437 乱码，仍需恢复 UTF-8。
     """
     if info.flag_bits & 0x800:
         # 规范写法：文件名本身就是 UTF-8
         return info.filename
 
-    if info.filename != info.orig_filename:
-        # zipfile 已经按 0x7075 的 Unicode Path 额外字段改正过名字，直接信它
-        return info.filename
-
     try:
         raw = info.filename.encode("cp437")
     except UnicodeEncodeError:
-        # 已经是正常 Unicode 了（某些 zipfile 版本会提前解码），别再折腾
+        # 含非 cp437 字符：zipfile 已按 0x7075 或自身规则解码出正常 Unicode 文件名
         return info.filename
 
     # 依次尝试 UTF-8（现在最常见）与 GB18030（GBK 的超集，兼容老 Windows 打包）
@@ -314,10 +327,13 @@ def load_source_bundle(zip_path: Path) -> SourceBundle:
             if decoded.endswith("/"):
                 continue
             parts = normalize_archive_parts(decoded)
-            if not parts:
+            if not parts or _is_ignored_entry(parts):
                 continue
-            if _is_ignored_entry(parts):
-                continue
+            if info.flag_bits & 0x1:
+                raise ConversionError(f"源压缩包包含加密条目，拒绝处理：{'/'.join(parts)}")
+            mode = info.external_attr >> 16
+            if info.create_system == 3 and mode and stat.S_ISLNK(mode):
+                raise ConversionError(f"源压缩包包含符号链接，拒绝处理：{'/'.join(parts)}")
             if parts in entries:
                 raise ConversionError(f"源压缩包存在重复条目：{'/'.join(parts)}")
             # 传 ZipInfo 对象读取，避免再按名字查一次 NameToInfo（也避开重名歧义）
@@ -376,78 +392,86 @@ def load_source_bundle(zip_path: Path) -> SourceBundle:
 # 配色解析与各平台补丁生成
 # ---------------------------------------------------------------------------
 
-def parse_squirrel_metro_colors(squirrel_custom_text: str) -> Dict[str, str]:
-    """只在 `preset_color_schemes/metro` 代码块作用域内提取 BGR 十六进制色值。
+def _strip_yaml_comment(line: str) -> str:
+    """去掉行尾未加引号的 # 注释（色值本身不含 #）。"""
+    idx = line.find("#")
+    return line[:idx] if idx >= 0 else line
 
-    为什么必须限定作用域？源文件里可能同时有多个配色方案；不限定就会把别的方案
-    的色值串进来（串色）。缺失字段自动回退到默认 metro 色板。
+
+def parse_squirrel_metro_colors(squirrel_custom_text: str) -> Dict[str, str]:
+    """只在 metro 配色作用域内提取色值，支持扁平键与嵌套 YAML 两种写法。
+
+    支持源包实际的扁平补丁键 `"preset_color_schemes/metro":`，也兼容标准嵌套写法
+    `preset_color_schemes:` 下的 `metro:` 子块。缺失字段回退到默认 metro 色板。
     """
     colors = dict(DEFAULT_METRO_COLORS)
     if not squirrel_custom_text:
         return colors
 
-    in_metro_block = False
     metro_indent: Optional[int] = None
+    schemes_indent: Optional[int] = None
 
-    for line in squirrel_custom_text.splitlines():
+    for raw_line in squirrel_custom_text.splitlines():
+        line = _strip_yaml_comment(raw_line).rstrip()
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
 
-        indent = len(line) - len(line.lstrip(" \t"))
-        if not in_metro_block:
-            if re.match(r'^["\']?preset_color_schemes/metro["\']?\s*:', stripped):
-                in_metro_block = True
+        indent = len(line) - len(line.lstrip(" "))
+
+        if schemes_indent is not None:
+            if indent <= schemes_indent:
+                schemes_indent = None
+            elif re.match(r'^["\']?metro["\']?\s*:\s*$', stripped):
                 metro_indent = indent
-            continue
+                schemes_indent = None
+                continue
 
-        # 缩进回到或小于 metro 键层级，说明已经离开 metro 块
-        if metro_indent is not None and indent <= metro_indent:
-            break
+        if metro_indent is not None:
+            if indent <= metro_indent:
+                metro_indent = None
+            else:
+                m = re.match(r"^([a-z0-9_]+)\s*:\s*(0x[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\b", stripped)
+                if m and m.group(1) in colors:
+                    colors[m.group(1)] = m.group(2).lower()
+                continue
 
-        m = re.match(r"^([a-z0-9_]+)\s*:\s*(0x[0-9a-fA-F]+)\b", stripped)
-        if m and m.group(1) in colors:
-            colors[m.group(1)] = m.group(2).lower()
+        if re.match(r'^["\']?preset_color_schemes/metro["\']?\s*:', stripped):
+            metro_indent = indent
+        elif re.match(r'^["\']?preset_color_schemes["\']?\s*:\s*$', stripped):
+            schemes_indent = indent
 
     return colors
 
 
 def render_default_custom_yaml(spec: PlatformSpec) -> str:
-    """生成目标平台专属的 default.custom.yaml。
+    """生成目标平台专属的 default.custom.yaml（最小补丁，不覆盖列表）。
 
-    费曼小贴士：Rime 的 *.custom.yaml 就像贴在原书上的「便签纸」（patch 机制），
-    只覆盖你想改的项，既生效又不破坏系统自带配置。
+    Rime 的 patch 对列表是「整体替换」而非追加：
+      - 若 patch schema_list，会把用户已有的其他输入方案从选单抹掉（源包 default.yaml
+        本身已默认启用 flypy，无需重复 patch）；
+      - 若 patch key_binder/bindings，会把默认的 32 条快捷键截断成 2 条（且 [ / ] 翻页
+        在 flypy.schema.yaml 中已经定义）。
+    因此这里只写细粒度叶子路径，保留其余默认配置与用户已有方案。
     """
     lines = [
         f"# Rime 全局自定义补丁（{spec.os_name} - {spec.frontend_name}）",
         "customization:",
         f"  distribution_code_name: {spec.distribution_code_name}",
         "patch:",
-        "  schema_list:",
-        "    - schema: flypy  # 默认启用小鹤音形",
         "  menu/page_size: 5  # 候选词个数（与 flypy.schema.yaml 的 menu.page_size 一致）",
     ]
 
     if not spec.is_mobile:
         lines.extend([
             "",
-            "  # 中西文切换策略：inline_ascii / commit_text / commit_code / noop",
+            "  # 中西文切换策略（逐键补丁，保留 Eisu_toggle 等其他按键设置）",
             "  ascii_composer/good_old_caps_lock: true",
-            "  ascii_composer/switch_key:",
-            "    Caps_Lock: noop",
-            "    Shift_L: commit_code",
-            "    Shift_R: noop",
-            "    Control_L: noop",
-            "    Control_R: noop",
-            "",
-            "  # 使用 [ / ] 进行候选翻页（与小鹤音形方案保持一致）",
-            "  key_binder/bindings:",
-            "    - when: paging",
-            "      accept: bracketleft",
-            "      send: Page_Up",
-            "    - when: has_menu",
-            "      accept: bracketright",
-            "      send: Page_Down",
+            "  ascii_composer/switch_key/Caps_Lock: noop",
+            "  ascii_composer/switch_key/Shift_L: commit_code",
+            "  ascii_composer/switch_key/Shift_R: noop",
+            "  ascii_composer/switch_key/Control_L: noop",
+            "  ascii_composer/switch_key/Control_R: noop",
         ])
 
     return "\n".join(lines) + "\n"
@@ -512,6 +536,56 @@ def patch_windows_lua_filter(raw_lua: bytes) -> bytes:
     return text.encode("utf-8")
 
 
+def patch_calculator_lua(raw_lua: bytes) -> bytes:
+    """修补计算器 Lua 对未输完/非法算式直接调用 nil 导致抛异常的问题。
+
+    原实现 `load("return "..expe)()`：输入 `=1+` 等中间状态时 load 返回 nil，
+    每次按键都会在 librime-lua 中报 `attempt to call a nil value`；算式运行时错误
+    同样未被捕获。改为先判空再 pcall 执行，并统一换行为 LF。
+    """
+    text = raw_lua.decode("utf-8").replace("\r\n", "\n")
+    old_snippet = '  local result = load("return "..expe)()\n  if result == nil then return end'
+    new_snippet = (
+        '  local chunk = load("return " .. expe)\n'
+        '  if not chunk then return end\n'
+        '  local ok, result = pcall(chunk)\n'
+        '  if not ok or result == nil then return end'
+    )
+    if new_snippet in text:
+        return text.encode("utf-8")
+    count = text.count(old_snippet)
+    if count != 1:
+        raise ConversionError(
+            f"calculator_translator.lua 的求值片段应恰好出现 1 次，实际 {count} 次"
+        )
+    return text.replace(old_snippet, new_snippet).encode("utf-8")
+
+
+def clean_user_dict_txt(filename: str, raw: bytes) -> bytes:
+    """清理 TSV 词库中的空词条坏行，并修复源包 flypy_sys.txt 丢失的 `＇` 词条。
+
+    源包 flypy_sys.txt 第 7185 行为 `\\tofbd\\t69`（词条为空，librime tsv.cc 每次启动告警）；
+    其前后按全角 ASCII 码位排列（U+FF02 `＂` 权重 70、U+FF40 `｀` 权重 68），缺失项是 `＇`。
+    只剔除 Tab 前完全为空的坏行：U+3000 全角空格本身是合法标点词条，不能按空白删掉。
+    未改动的干净文件原样返回 bytes，保持字节级不变。
+    """
+    text = raw.decode("utf-8")
+    out: List[str] = []
+    changed = False
+    for line in text.split("\n"):
+        bare = line.rstrip("\r")
+        if bare and not bare.startswith("#"):
+            if filename == "flypy_sys.txt" and bare == "\tofbd\t69":
+                line = "＇\tofbd\t69"
+                bare = line
+                changed = True
+            if bare.split("\t", 1)[0] == "":
+                changed = True
+                continue
+        out.append(line)
+    return "\n".join(out).encode("utf-8") if changed else raw
+
+
 # ---------------------------------------------------------------------------
 # 各平台安装说明（随包 README_<平台>.txt）
 # ---------------------------------------------------------------------------
@@ -519,9 +593,9 @@ def patch_windows_lua_filter(raw_lua: bytes) -> bytes:
 def render_platform_readme(spec: PlatformSpec, schema_version: str, full_code_enabled: bool) -> str:
     """用通俗易懂的步骤编写各平台安装说明（参考 rime.im/docs 与 fcitx5-android FAQ）。"""
     mode_note = (
-        "已开启「全码字（初学模式）」（已自动将 flypy_full全码字.txt 启用为 flypy_full.txt）。"
+        "已开启「全码字（初学模式）」（flypy_full.txt 已写入全码字词库）。"
         if full_code_enabled
-        else "默认为「熟手模式」。如需补全所有单字全码，可将 flypy_full全码字.txt 重命名为 flypy_full.txt 后重新部署。"
+        else "默认为「熟手模式」（flypy_full.txt 为空白占位词库；如需全码字，可把 flypy_full全码字.txt 内容复制进 flypy_full.txt 后重新部署，或使用 --enable-full-code 包）。"
     )
 
     guides: Dict[str, str] = {
@@ -551,7 +625,7 @@ def render_platform_readme(spec: PlatformSpec, schema_version: str, full_code_en
             f"3. 将本压缩包内的全部文件与文件夹解压覆盖进去，回到同文设置点击「部署」等待完成。\n\n"
             f"【本包已做的适配】\n"
             f"- 保留 build/ 预编译码表与 lua/ 脚本，移除 macOS 专属配置。\n"
-            f"- 将 default.custom.yaml 精简适配为移动端 Trime（默认启用 flypy 方案）。\n"
+            f"- 精简 default.custom.yaml（保留源包默认 flypy 方案且不覆盖你的方案列表）。\n"
             f"- {mode_note}\n"
         ),
         "fcitx5-android": (
@@ -569,7 +643,7 @@ def render_platform_readme(spec: PlatformSpec, schema_version: str, full_code_en
             f"5. 回到 fcitx5-android -> 附加组件/输入法 -> 中州韵设置 -> 点击「重新部署」即可生效。\n\n"
             f"【本包已做的适配】\n"
             f"- 保留 build/ 预编译码表与 lua/ 脚本，移除 macOS 专属配置。\n"
-            f"- 将 default.custom.yaml 精简适配为移动端 fcitx5-rime（默认启用 flypy 方案）。\n"
+            f"- 精简 default.custom.yaml（保留源包默认 flypy 方案且不覆盖你的方案列表）。\n"
             f"- {mode_note}\n"
         ),
         "fcitx5-rime": (
@@ -585,7 +659,7 @@ def render_platform_readme(spec: PlatformSpec, schema_version: str, full_code_en
             f"3. 在 Fcitx5 配置中添加「Rime」，右键状态栏图标点击「重新部署」（或执行 fcitx5-remote -r）。\n\n"
             f"【本包已做的适配】\n"
             f"- 保留 build/ 预编译码表与 lua/ 脚本，移除 macOS 专属配置。\n"
-            f"- 将 default.custom.yaml 适配为桌面端 fcitx5-rime（默认启用 flypy 方案）。\n"
+            f"- 精简 default.custom.yaml（保留源包默认 flypy 方案且不覆盖你的方案列表与按键表）。\n"
             f"- {mode_note}\n"
         ),
     }
@@ -605,21 +679,31 @@ def build_platform_files(
     """在内存中构造单个目标平台的完整文件字典（路径 -> UTF-8/二进制字节）。"""
     files: Dict[str, bytes] = dict(bundle.core_files)
 
-    # 可选开启初学模式（全码字）：flypy.schema.yaml 中 custom_phraseQMZ 指向 user_dict: flypy_full
-    if enable_full_code and "flypy_full全码字.txt" in files:
+    for txt_name in USER_DICT_TXT_FILES:
+        if txt_name in files:
+            files[txt_name] = clean_user_dict_txt(txt_name, files[txt_name])
+
+    # 初学/熟手模式都显式提供 flypy_full.txt，避免：
+    # 1) 熟手模式启动时 librime 报 stabledb 'flypy_full' does not exist；
+    # 2) 先覆盖安装初学包再覆盖安装熟手包时，旧 flypy_full.txt 残留导致模式切不回来。
+    if enable_full_code:
         files["flypy_full.txt"] = files.pop("flypy_full全码字.txt")
+    else:
+        files["flypy_full.txt"] = FULL_CODE_PLACEHOLDER.encode("utf-8")
 
     # 覆盖平台专属 default.custom.yaml
     files["default.custom.yaml"] = render_default_custom_yaml(spec).encode("utf-8")
 
-    # Windows 小狼毫专属：移植 metro 配色 + 修补 Lua 路径判断
+    # 全平台修复计算器 Lua 不完整算式崩溃；Windows 额外移植 metro 配色 + 修路径判断
+    calc_key = "lua/calculator_translator.lua"
+    files[calc_key] = patch_calculator_lua(files[calc_key])
+
     if spec.key == "weasel":
         files["weasel.custom.yaml"] = render_weasel_custom_yaml(
             metro_colors, bundle.schema_version
         ).encode("utf-8")
         filter_key = "lua/OJC/add_word_filter.lua"
-        if filter_key in files:
-            files[filter_key] = patch_windows_lua_filter(files[filter_key])
+        files[filter_key] = patch_windows_lua_filter(files[filter_key])
 
     # 写入平台专属安装指南
     files[f"README_{spec.key}.txt"] = render_platform_readme(
@@ -648,7 +732,11 @@ def write_deterministic_zip(
     """
     output_zip = Path(output_zip)
     output_zip.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = output_zip.with_name(output_zip.name + ".tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_zip.name}.", suffix=".tmp", dir=output_zip.parent
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     try:
         with zipfile.ZipFile(
             tmp_path,
@@ -665,6 +753,7 @@ def write_deterministic_zip(
                 # 且 3.11 的字段叫 _compresslevel、3.14 才改叫 compress_level ——
                 # 用 writestr 的形参两边都能走到正确字段。
                 zf.writestr(zinfo, files[rel_path], compresslevel=compresslevel)
+        os.chmod(tmp_path, 0o644)
         tmp_path.replace(output_zip)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -702,24 +791,32 @@ def verify_output_zip(
         for n in names:
             normalize_archive_parts(n)  # 目录穿越/绝对路径守卫
 
-        required = list(REQUIRED_CORE_FILES) + ["default.custom.yaml", f"README_{spec.key}.txt"]
-        missing = [r for r in required if r not in name_set and r != "flypy_full全码字.txt"]
+        required = list(REQUIRED_CORE_FILES) + [
+            "default.custom.yaml", f"README_{spec.key}.txt", "flypy_full.txt",
+        ]
+        missing = [
+            r for r in required
+            if r not in name_set and not (enable_full_code and r == "flypy_full全码字.txt")
+        ]
         if missing:
             raise RuntimeError(f"输出包缺少必需文件：{zip_path.name} -> {missing}")
 
         if enable_full_code:
-            if "flypy_full.txt" not in name_set or "flypy_full全码字.txt" in name_set:
-                raise RuntimeError(f"初学模式输出包的全码字文件名不对：{zip_path.name}")
+            if "flypy_full全码字.txt" in name_set or zf.read("flypy_full.txt") == FULL_CODE_PLACEHOLDER.encode("utf-8"):
+                raise RuntimeError(f"初学模式输出包的全码字内容不对：{zip_path.name}")
         else:
             if "flypy_full全码字.txt" not in name_set:
                 raise RuntimeError(f"输出包缺少全码字词库：{zip_path.name}")
+            if zf.read("flypy_full.txt") != FULL_CODE_PLACEHOLDER.encode("utf-8"):
+                raise RuntimeError(f"熟手模式的全码字占位词库不对：{zip_path.name}")
 
         if spec.key == "weasel" and "weasel.custom.yaml" not in name_set:
             raise RuntimeError(f"Windows 包缺少 weasel.custom.yaml：{zip_path.name}")
 
-        # 内容级断言：防止「文件在但补丁是空的」这种假阳性通过
-        if b"schema: flypy" not in zf.read("default.custom.yaml"):
-            raise RuntimeError(f"default.custom.yaml 没有启用 flypy 方案：{zip_path.name}")
+        # 内容级断言：补丁必须生效且不整体覆盖列表
+        default_custom = zf.read("default.custom.yaml")
+        if b"patch:" not in default_custom or b"schema_list:" in default_custom or b"key_binder/bindings:" in default_custom:
+            raise RuntimeError(f"default.custom.yaml 补丁不完整或覆盖了列表：{zip_path.name}")
         if spec.key == "weasel":
             if b"preset_color_schemes/metro" not in zf.read("weasel.custom.yaml"):
                 raise RuntimeError(f"weasel.custom.yaml 缺少 metro 配色：{zip_path.name}")
@@ -920,13 +1017,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         target_specs = parse_platforms(args.platforms)
         bundle = load_source_bundle(source_zip)
         tag_name = resolve_tag_name(args.tag, bundle.schema_version)
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     metro_colors = parse_squirrel_metro_colors(bundle.squirrel_custom_text)
     output_dir = Path(args.output)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Source archive : {source_zip.name}")
     print(f"Schema version : {bundle.schema_version}")
@@ -938,6 +1034,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     artifacts: List[str] = []
 
     try:
+        output_dir.mkdir(parents=True, exist_ok=True)
         for spec in target_specs:
             platform_files = build_platform_files(
                 bundle=bundle,
@@ -954,46 +1051,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             checksum_lines.append(f"{digest}  {out_zip.name}")
             artifacts.append(out_zip.name)
             print(f"  [OK] {spec.key:14s} -> {out_zip.name} ({size_mib:.2f} MiB, sha256={digest[:12]}...)")
+
+        checksums_text = "\n".join(checksum_lines) + "\n"
+        (output_dir / "SHA256SUMS.txt").write_text(checksums_text, encoding="utf-8", newline="\n")
+
+        release_name = f"小鹤音形 Rime 跨平台适配包 ({tag_name})"
+        release_notes_md = render_release_notes(
+            source_name=source_zip.name,
+            schema_version=bundle.schema_version,
+            built_specs=target_specs,
+            checksums_text=checksums_text,
+            enable_full_code=args.enable_full_code,
+            extra_notes=args.release_notes,
+        )
+        (output_dir / "RELEASE_NOTES.md").write_text(release_notes_md, encoding="utf-8", newline="\n")
+
+        manifest = {
+            "source_zip": source_zip.name,
+            "schema_version": bundle.schema_version,
+            "tag_name": tag_name,
+            "release_name": release_name,
+            "enable_full_code": args.enable_full_code,
+            "platforms": [spec.key for spec in target_specs],
+            "artifacts": artifacts,
+            "checksums": {
+                line.split()[1]: line.split()[0] for line in checksum_lines
+            },
+        }
+        (output_dir / "build-manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        if args.github_output:
+            with open(args.github_output, "a", encoding="utf-8") as fh:
+                fh.write(f"tag={tag_name}\n")
+                fh.write(f"release_name={release_name}\n")
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-
-    checksums_text = "\n".join(checksum_lines) + "\n"
-    (output_dir / "SHA256SUMS.txt").write_text(checksums_text, encoding="utf-8", newline="\n")
-
-    release_name = f"小鹤音形 Rime 跨平台适配包 ({tag_name})"
-    release_notes_md = render_release_notes(
-        source_name=source_zip.name,
-        schema_version=bundle.schema_version,
-        built_specs=target_specs,
-        checksums_text=checksums_text,
-        enable_full_code=args.enable_full_code,
-        extra_notes=args.release_notes,
-    )
-    (output_dir / "RELEASE_NOTES.md").write_text(release_notes_md, encoding="utf-8", newline="\n")
-
-    manifest = {
-        "source_zip": source_zip.name,
-        "schema_version": bundle.schema_version,
-        "tag_name": tag_name,
-        "release_name": release_name,
-        "enable_full_code": args.enable_full_code,
-        "platforms": [spec.key for spec in target_specs],
-        "artifacts": artifacts,
-        "checksums": {
-            line.split()[1]: line.split()[0] for line in checksum_lines
-        },
-    }
-    (output_dir / "build-manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-
-    if args.github_output:
-        with open(args.github_output, "a", encoding="utf-8") as fh:
-            fh.write(f"tag={tag_name}\n")
-            fh.write(f"release_name={release_name}\n")
 
     print(f"\nDone: {len(artifacts)} package(s) verified in {output_dir.resolve()}")
     return 0

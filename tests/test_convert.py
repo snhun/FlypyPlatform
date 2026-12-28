@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import contextlib
 import io
+import struct
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -139,6 +141,118 @@ patch:
             convert.write_deterministic_zip(data, p9, compresslevel=9)
             self.assertGreater(p1.stat().st_size, p9.stat().st_size)
 
+    def test_decode_zip_filename_with_backslash_separator_mojibake(self) -> None:
+        # Windows 上 zipfile._sanitize_filename 会把 \ 换成 /，使 filename != orig_filename，
+        # 但内容仍是 cp437 乱码，不能被误判为 0x7075 已修复而跳过恢复。
+        raw = "rime\\小鹤.txt".encode("utf-8").decode("cp437")
+        info = zipfile.ZipInfo(raw.replace("\\", "/"))
+        decoded = convert.decode_zip_filename(info)
+        self.assertIn("小鹤.txt", decoded)
+
+    def test_default_custom_yaml_does_not_replace_lists(self) -> None:
+        # 回归：Rime 的 patch 对列表整体替换。旧实现把 default 的 key_binder/bindings
+        # 从 32 条截断成 2 条，并用 schema_list 覆盖掉用户已有的其他输入方案。
+        for spec in convert.PLATFORM_SPECS.values():
+            text = convert.render_default_custom_yaml(spec)
+            self.assertNotIn("schema_list", text)
+            self.assertNotIn("key_binder", text)
+            self.assertIn("menu/page_size: 5", text)
+            self.assertIn(f"distribution_code_name: {spec.distribution_code_name}", text)
+            if not spec.is_mobile:
+                self.assertIn("ascii_composer/switch_key/Shift_L: commit_code", text)
+        self.assertEqual(convert.PLATFORM_SPECS["fcitx5-rime"].distribution_code_name, "fcitx-rime")
+        self.assertEqual(convert.PLATFORM_SPECS["fcitx5-android"].distribution_code_name, "fcitx-rime")
+
+    def test_metro_color_parser_nested_yaml_and_inline_comments(self) -> None:
+        sample = """
+# top comment
+patch:
+  preset_color_schemes:
+    other:
+      back_color: 0x111111
+    metro:
+      back_color: 0x123456  # inline comment
+      border_color: 0x12345
+      text_color: 0xabcdef # trailing
+  style/color_scheme: metro
+"""
+        colors = convert.parse_squirrel_metro_colors(sample)
+        self.assertEqual(colors["back_color"], "0x123456")
+        self.assertEqual(colors["text_color"], "0xabcdef")
+        # 非 6/8 位十六进制数不识别，回退默认色值
+        self.assertEqual(colors["border_color"], convert.DEFAULT_METRO_COLORS["border_color"])
+
+    def test_clean_user_dict_txt_preserves_ideographic_space(self) -> None:
+        clean = b"# comment\nword\tcode\n"
+        self.assertIs(convert.clean_user_dict_txt("flypy_sys.txt", clean), clean)
+
+        raw = "# c\n\u3000\t;b\n\tofbd\t69\n\tbadcode\n".encode("utf-8")
+        cleaned_sys = convert.clean_user_dict_txt("flypy_sys.txt", raw).decode("utf-8")
+        self.assertIn("\u3000\t;b\n", cleaned_sys)
+        self.assertIn("＇\tofbd\t69\n", cleaned_sys)
+        self.assertNotIn("\n\tofbd", cleaned_sys)
+
+        raw_other = b"\nempty\tcode\n\tothercode\n"
+        cleaned_other = convert.clean_user_dict_txt("flypy_user.txt", raw_other).decode("utf-8")
+        self.assertEqual(cleaned_other, "\nempty\tcode\n")
+
+    def test_patch_calculator_lua(self) -> None:
+        raw = (
+            "-- comment\r\n"
+            '  local result = load("return "..expe)()\r\n'
+            "  if result == nil then return end\r\n"
+        ).encode("utf-8")
+        patched = convert.patch_calculator_lua(raw)
+        self.assertNotIn(b"\r\n", patched)
+        text = patched.decode("utf-8")
+        self.assertIn('local chunk = load("return " .. expe)', text)
+        self.assertIn("if not chunk then return end", text)
+        self.assertIn("pcall(chunk)", text)
+        # 幂等
+        self.assertEqual(convert.patch_calculator_lua(patched), patched)
+        with self.assertRaises(ValueError):
+            convert.patch_calculator_lua(b"unrelated")
+
+    def test_load_source_bundle_rejects_unsafe_zip_entries(self) -> None:
+        def write_base(zf: zipfile.ZipFile) -> None:
+            zf.writestr("rime/flypy.schema.yaml", "schema:\n  version: '1'\n")
+
+        # 1) 重复条目
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dup.zip"
+            with zipfile.ZipFile(p, "w") as zf:
+                write_base(zf)
+                with self.assertWarns(UserWarning):
+                    zf.writestr("rime/flypy.schema.yaml", "dup")
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(p)
+
+        # 2) 符号链接条目
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "link.zip"
+            with zipfile.ZipFile(p, "w") as zf:
+                write_base(zf)
+                zi = zipfile.ZipInfo("rime/link.txt")
+                zi.create_system = 3
+                zi.external_attr = 0o120777 << 16
+                zf.writestr(zi, b"flypy.schema.yaml")
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(p)
+
+        # 3) 加密标志位（bit 0）在真正 zf.read 解密前就拦截
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "enc.zip"
+            with zipfile.ZipFile(p, "w") as zf:
+                write_base(zf)
+            data = bytearray(p.read_bytes())
+            for sig, off in ((b"PK\x01\x02", 8), (b"PK\x03\x04", 6)):
+                pos = data.find(sig)
+                self.assertGreaterEqual(pos, 0)
+                struct.pack_into("<H", data, pos + off, struct.unpack_from("<H", data, pos + off)[0] | 1)
+            p.write_bytes(data)
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(p)
+
 
 @unittest.skipUnless(SOURCE_ZIP.is_file(), "source ZIP not present")
 class TestSourceBundle(unittest.TestCase):
@@ -247,12 +361,31 @@ class TestConvertEndToEnd(unittest.TestCase):
             self.assertEqual(rc, 0)
             for spec in convert.PLATFORM_SPECS.values():
                 with zipfile.ZipFile(Path(tmp) / spec.output_filename) as zf:
+                    intentional_changes = {
+                        "default.custom.yaml",
+                        "flypy_sys.txt",
+                        "lua/calculator_translator.lua",
+                    }
                     for rel, data in bundle.core_files.items():
-                        if rel == "default.custom.yaml":
-                            continue  # 这个文件会被平台补丁覆盖（预期之内）
+                        if rel in intentional_changes:
+                            continue  # 补丁覆盖、坏行修复、计算器防崩（预期之内）
                         if spec.key == "weasel" and rel == "lua/OJC/add_word_filter.lua":
                             continue  # 只有 Windows 包会打 Lua 路径补丁
                         self.assertEqual(zf.read(rel), data, f"{spec.output_filename}:{rel}")
+
+                    # 有意修改的文件必须确实包含对应修复
+                    sys_txt = zf.read("flypy_sys.txt").decode("utf-8")
+                    self.assertIn("＇\tofbd\t69\n", sys_txt)
+                    self.assertIn("\u3000\t;b\n", sys_txt)
+                    self.assertNotIn("\n\tofbd", sys_txt)
+
+                    calc = zf.read("lua/calculator_translator.lua").decode("utf-8")
+                    self.assertIn("pcall(chunk)", calc)
+                    self.assertNotIn("\r", calc)
+
+                    # 源包 default.yaml 本身已启用 flypy，因此不需要在 default.custom.yaml 覆盖 schema_list
+                    self.assertIn(b"- schema: flypy", zf.read("default.yaml"))
+                    self.assertIn("flypy_full.txt", zf.namelist())
 
     def test_verify_catches_nested_macos_leak(self) -> None:
         bundle = convert.load_source_bundle(SOURCE_ZIP)
@@ -325,6 +458,41 @@ class TestConvertEndToEnd(unittest.TestCase):
             text = gh_out.read_text(encoding="utf-8")
             self.assertIn("tag=v-gh-test\n", text)
             self.assertIn("release_name=", text)
+            # 原子写入成功后不得残留任何 .tmp 临时文件
+            leftovers = [p for p in Path(tmp).rglob("*.tmp")]
+            self.assertEqual(leftovers, [])
+
+    def test_output_io_errors_return_1_cleanly(self) -> None:
+        # 输出路径已存在且是普通文件：mkdir 抛 FileExistsError，必须捕获并返回 1
+        with tempfile.TemporaryDirectory() as tmp:
+            blocking_file = Path(tmp) / "not_a_dir"
+            blocking_file.write_text("x")
+            rc, _, err = run_main([
+                "--source", str(SOURCE_ZIP), "--output", str(blocking_file),
+                "--platforms", "weasel", "--tag", "v-io-test",
+            ])
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR", err)
+            self.assertNotIn("Traceback", err)
+
+        # --github-output 指向不存在的目录：写最后一步失败也要优雅返回 1
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, _, err = run_main([
+                "--source", str(SOURCE_ZIP), "--output", tmp,
+                "--platforms", "weasel", "--tag", "v-io-test2",
+                "--github-output", str(Path(tmp) / "missing_dir" / "out.txt"),
+            ])
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_failed_zip_write_cleans_up_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "target.zip"
+            with mock.patch("zipfile.ZipFile.writestr", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    convert.write_deterministic_zip({"a.txt": b"data"}, out)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 if __name__ == "__main__":
