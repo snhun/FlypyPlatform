@@ -149,17 +149,21 @@ patch:
         decoded = convert.decode_zip_filename(info)
         self.assertIn("小鹤.txt", decoded)
 
-    def test_default_custom_yaml_does_not_replace_lists(self) -> None:
-        # 回归：Rime 的 patch 对列表整体替换。旧实现把 default 的 key_binder/bindings
-        # 从 32 条截断成 2 条，并用 schema_list 覆盖掉用户已有的其他输入方案。
+    def test_default_custom_yaml_enables_flypy_for_overlay_installs(self) -> None:
+        # 回归（曾导致覆盖安装后完全无法输入）：Rime 部署时若共享目录 default.yaml
+        # 的 config_version 高于用户目录里的版本，会用共享 default.yaml 替换后再打补丁。
+        # 因此 default.custom.yaml 必须包含 schema_list 补丁来启用 flypy。
         for spec in convert.PLATFORM_SPECS.values():
             text = convert.render_default_custom_yaml(spec)
-            self.assertNotIn("schema_list", text)
-            self.assertNotIn("key_binder", text)
+            self.assertIn("schema_list:", text)
+            self.assertIn("- schema: flypy", text)
             self.assertIn("menu/page_size: 5", text)
             self.assertIn(f"distribution_code_name: {spec.distribution_code_name}", text)
             if not spec.is_mobile:
+                self.assertIn("key_binder/bindings:", text)
                 self.assertIn("ascii_composer/switch_key/Shift_L: commit_code", text)
+            else:
+                self.assertNotIn("key_binder/bindings:", text)
         self.assertEqual(convert.PLATFORM_SPECS["fcitx5-rime"].distribution_code_name, "fcitx-rime")
         self.assertEqual(convert.PLATFORM_SPECS["fcitx5-android"].distribution_code_name, "fcitx-rime")
 
@@ -383,7 +387,8 @@ class TestConvertEndToEnd(unittest.TestCase):
                     self.assertIn("pcall(chunk)", calc)
                     self.assertNotIn("\r", calc)
 
-                    # 源包 default.yaml 本身已启用 flypy，因此不需要在 default.custom.yaml 覆盖 schema_list
+                    # default.custom.yaml 必须通过 schema_list 补丁启用 flypy（覆盖安装时系统 default.yaml 会替换包内版本）
+                    self.assertIn(b"- schema: flypy", zf.read("default.custom.yaml"))
                     self.assertIn(b"- schema: flypy", zf.read("default.yaml"))
                     self.assertIn("flypy_full.txt", zf.namelist())
 

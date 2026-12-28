@@ -62,7 +62,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-PROGRAM_VERSION = "2.1.0"
+PROGRAM_VERSION = "2.1.1"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE_ZIP = "小鹤音形“鼠须管”for macOS.zip"
@@ -445,20 +445,21 @@ def parse_squirrel_metro_colors(squirrel_custom_text: str) -> Dict[str, str]:
 
 
 def render_default_custom_yaml(spec: PlatformSpec) -> str:
-    """生成目标平台专属的 default.custom.yaml（最小补丁，不覆盖列表）。
+    """生成目标平台专属的 default.custom.yaml。
 
-    Rime 的 patch 对列表是「整体替换」而非追加：
-      - 若 patch schema_list，会把用户已有的其他输入方案从选单抹掉（源包 default.yaml
-        本身已默认启用 flypy，无需重复 patch）；
-      - 若 patch key_binder/bindings，会把默认的 32 条快捷键截断成 2 条（且 [ / ] 翻页
-        在 flypy.schema.yaml 中已经定义）。
-    因此这里只写细粒度叶子路径，保留其余默认配置与用户已有方案。
+    关键约束：`schema_list` 补丁绝对不能省。覆盖安装时 librime 的部署任务会把
+    共享数据目录里的 default.yaml（通常是前端自带的 0.40 版，版本号高于源包 0.38）
+    复制进用户目录，再应用 default.custom.yaml；若没有 schema_list 补丁，方案列表
+    会保持前端默认的 luna_pinyin 等，flypy 根本不会被部署，导致完全无法输入。
+    桌面端保留经用户验证可用的 [ / ] 翻页绑定与逐键中西文切换补丁。
     """
     lines = [
         f"# Rime 全局自定义补丁（{spec.os_name} - {spec.frontend_name}）",
         "customization:",
         f"  distribution_code_name: {spec.distribution_code_name}",
         "patch:",
+        "  schema_list:",
+        "    - schema: flypy  # 默认启用小鹤音形（覆盖安装时防止被系统 default.yaml 覆盖掉）",
         "  menu/page_size: 5  # 候选词个数（与 flypy.schema.yaml 的 menu.page_size 一致）",
     ]
 
@@ -472,6 +473,15 @@ def render_default_custom_yaml(spec: PlatformSpec) -> str:
             "  ascii_composer/switch_key/Shift_R: noop",
             "  ascii_composer/switch_key/Control_L: noop",
             "  ascii_composer/switch_key/Control_R: noop",
+            "",
+            "  # 使用 [ / ] 进行候选翻页（与小鹤音形方案保持一致）",
+            "  key_binder/bindings:",
+            "    - when: paging",
+            "      accept: bracketleft",
+            "      send: Page_Up",
+            "    - when: has_menu",
+            "      accept: bracketright",
+            "      send: Page_Down",
         ])
 
     return "\n".join(lines) + "\n"
@@ -625,7 +635,7 @@ def render_platform_readme(spec: PlatformSpec, schema_version: str, full_code_en
             f"3. 将本压缩包内的全部文件与文件夹解压覆盖进去，回到同文设置点击「部署」等待完成。\n\n"
             f"【本包已做的适配】\n"
             f"- 保留 build/ 预编译码表与 lua/ 脚本，移除 macOS 专属配置。\n"
-            f"- 精简 default.custom.yaml（保留源包默认 flypy 方案且不覆盖你的方案列表）。\n"
+            f"- 适配 default.custom.yaml 启用 flypy 方案（兼容已有 Rime 环境的覆盖安装与重新部署）。\n"
             f"- {mode_note}\n"
         ),
         "fcitx5-android": (
@@ -643,7 +653,7 @@ def render_platform_readme(spec: PlatformSpec, schema_version: str, full_code_en
             f"5. 回到 fcitx5-android -> 附加组件/输入法 -> 中州韵设置 -> 点击「重新部署」即可生效。\n\n"
             f"【本包已做的适配】\n"
             f"- 保留 build/ 预编译码表与 lua/ 脚本，移除 macOS 专属配置。\n"
-            f"- 精简 default.custom.yaml（保留源包默认 flypy 方案且不覆盖你的方案列表）。\n"
+            f"- 适配 default.custom.yaml 启用 flypy 方案（兼容已有 Rime 环境的覆盖安装与重新部署）。\n"
             f"- {mode_note}\n"
         ),
         "fcitx5-rime": (
@@ -659,7 +669,7 @@ def render_platform_readme(spec: PlatformSpec, schema_version: str, full_code_en
             f"3. 在 Fcitx5 配置中添加「Rime」，右键状态栏图标点击「重新部署」（或执行 fcitx5-remote -r）。\n\n"
             f"【本包已做的适配】\n"
             f"- 保留 build/ 预编译码表与 lua/ 脚本，移除 macOS 专属配置。\n"
-            f"- 精简 default.custom.yaml（保留源包默认 flypy 方案且不覆盖你的方案列表与按键表）。\n"
+            f"- 适配 default.custom.yaml 启用 flypy 方案（兼容已有 Rime 环境的覆盖安装与重新部署）。\n"
             f"- {mode_note}\n"
         ),
     }
@@ -813,10 +823,10 @@ def verify_output_zip(
         if spec.key == "weasel" and "weasel.custom.yaml" not in name_set:
             raise RuntimeError(f"Windows 包缺少 weasel.custom.yaml：{zip_path.name}")
 
-        # 内容级断言：补丁必须生效且不整体覆盖列表
+        # 内容级断言：必须包含 schema_list 启用 flypy，否则覆盖安装时会被系统 default.yaml 顶掉
         default_custom = zf.read("default.custom.yaml")
-        if b"patch:" not in default_custom or b"schema_list:" in default_custom or b"key_binder/bindings:" in default_custom:
-            raise RuntimeError(f"default.custom.yaml 补丁不完整或覆盖了列表：{zip_path.name}")
+        if b"schema_list:" not in default_custom or b"schema: flypy" not in default_custom:
+            raise RuntimeError(f"default.custom.yaml 没有通过 schema_list 启用 flypy：{zip_path.name}")
         if spec.key == "weasel":
             if b"preset_color_schemes/metro" not in zf.read("weasel.custom.yaml"):
                 raise RuntimeError(f"weasel.custom.yaml 缺少 metro 配色：{zip_path.name}")

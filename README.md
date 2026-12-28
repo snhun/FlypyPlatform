@@ -21,10 +21,12 @@ Rime 只有两层：
 ③ 给目标前端写最小 `*.custom.yaml` 补丁（Weasel 另移植 `metro` 配色 + 修 Lua 反斜杠路径）。
 
 > 费曼自检：删掉 `build/*.bin` 为什么打不出字？因为小鹤没有明文词表——这三个 .bin 就是字典。
-> `*.custom.yaml` 是贴在原书上的「便签纸」(patch)，只覆盖差异；补丁只写叶子路径，不整体替换
-> `schema_list` 或 `key_binder/bindings`，避免抹掉用户已有方案或截断默认快捷键。「初学模式」会把全码字写入
-> `flypy_full.txt`（`user_dict: flypy_full` 随之生效）；「熟手模式」则写入带注释头的空白占位 `flypy_full.txt`，
-> 既消除 `stabledb 'flypy_full' does not exist` 告警，也避免先装初学包再覆盖熟手包时旧全码字残留。
+> `*.custom.yaml` 是贴在原书上的「便签纸」(patch)。`schema_list: - schema: flypy` 补丁必须保留：
+> 覆盖安装到已有 Rime 环境时，系统共享目录里版本号更高的 `default.yaml`（如 `0.40`）会替换包内的
+> `0.38` 版本再应用补丁，缺少 `schema_list` 会导致 `flypy` 不在方案列表里而完全无法输入。
+> 「初学模式」会把全码字写入 `flypy_full.txt`（`user_dict: flypy_full` 随之生效）；「熟手模式」则写入
+> 带注释头的空白占位 `flypy_full.txt`，既消除 `stabledb 'flypy_full' does not exist` 告警，也避免
+> 先装初学包再覆盖熟手包时旧全码字残留。
 
 ## 已做的运行时修复与兼容处理
 
