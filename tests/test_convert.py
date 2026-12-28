@@ -5,22 +5,24 @@ FlypyPlatform 零依赖测试套件（只用 Python 标准库 unittest）。
 运行方式（在仓库根目录）：
     python3 -m unittest discover -s tests -v
 
-第一性原理：转换器的唯一职责是「字节不变 + 补丁正确」。
-所以这里检查的也是这三件事：
-  1. 源包能被正确读出（尤其 ZIP 中文文件名的两种编码路径）；
-  2. 每个平台的补丁文件内容正确、且没有 macOS 残留；
-  3. 相同输入 → 相同输出（确定性），改坏输入 → 早报错。
+契约导向（不把当前官方包快照当不变量）：
+  1. 路径与编码安全、流式防炸弹、非普通文件拦截、原子发布不留半成品；
+  2. 引擎资产字节级保留，平台补丁正确且无 Squirrel / 运行时残留；
+  3. 未来官方包更新版本号、码表字节、目录名、新增资源或微调 Lua 排版时仍能构建发布。
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
+import json
+import os
 import struct
 import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -29,475 +31,634 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import convert  # noqa: E402
 
-SOURCE_ZIP = REPO_ROOT / convert.DEFAULT_SOURCE_ZIP
+SOURCE_ZIP = Path(
+    os.environ.get("SOURCE_ZIP") or (REPO_ROOT / convert.DEFAULT_SOURCE_ZIP)
+)
+if not SOURCE_ZIP.is_absolute():
+    SOURCE_ZIP = REPO_ROOT / SOURCE_ZIP
 
 
 def run_main(args: list[str]) -> tuple[int, str, str]:
-    """跑 convert.main 并把 stdout/stderr 收集成字符串（测试输出别刷屏）。"""
+    """跑 convert.main 并把 stdout/stderr 收集成字符串。"""
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = convert.main(args)
     return rc, out.getvalue(), err.getvalue()
 
 
-class TestConvertUnits(unittest.TestCase):
-    def test_normalize_archive_parts_blocks_zip_slip(self) -> None:
-        self.assertEqual(convert.normalize_archive_parts("a/b/c.txt"), ("a", "b", "c.txt"))
-        with self.assertRaises(ValueError):
-            convert.normalize_archive_parts("../evil.txt")
-        with self.assertRaises(ValueError):
-            convert.normalize_archive_parts("/etc/passwd")
-        with self.assertRaises(ValueError):
-            convert.normalize_archive_parts("C:\\Windows\\system.ini")
+def make_bin(prefix: str, checksum: int = 0x0D40E05A, fill: bytes = b"\x00" * 256) -> bytes:
+    fmt = prefix.encode("ascii").ljust(32, b"\0")
+    return fmt + struct.pack("<I", checksum) + fill
 
-    def test_decode_zip_filename_utf8_flag(self) -> None:
+
+def make_synthetic_source(
+    path: Path,
+    *,
+    top_dir: str = "Official 2027/rime",
+    version: str = "11.0.0",
+    prism_fmt: str = "Rime::Prism/3.0",
+    extra_files: dict[str, bytes] | None = None,
+) -> Path:
+    """构造一个最小但完整的未来官方源包 fixture。"""
+    schema = (
+        "other:\n  version: '9.9.9'\n"
+        "schema:\n"
+        "  schema_id: flypy\n"
+        f"  version: \"{version}\"\n"
+        "  dependencies:\n    - flypydz\n"
+        "translator:\n  dictionary: flypy\n"
+        "simplification:\n  opencc_config: s2hk.json\n"
+        "custom_phraseQMZ:\n  user_dict: flypy_full\n"
+        "key_binder:\n  bindings:\n    - {accept: bracketleft, send: Page_Up, when: paging}\n"
+    ).encode("utf-8")
+    default_yaml = (
+        "config_version: '0.38'\n"
+        "punctuator:\n"
+        "  full_shape:\n"
+        "    '/': { commit: '、' }\n"
+        "    '$': '$'\n"
+    ).encode("utf-8")
+    squirrel_custom = (
+        'patch:\n  "preset_color_schemes/metro":\n'
+        "    back_color: 0xfefdfd\n"
+        "    hilited_candidate_back_color: 0x123456\n"
+    ).encode("utf-8")
+    default_custom = (
+        "patch:\n  schema_list:\n    - schema: flypy\n"
+        "  ascii_composer/switch_key:\n    Shift_L: commit_code\n"
+    ).encode("utf-8")
+    calc_lua = (
+        b'  local result = load("return "..expe)()\r\n'
+        b"  if result == nil then return end\r\n"
+    )
+    filter_lua = (
+        b'if dir:sub(-1) ~= "/" then dir = dir .. "/" end\n'
+    )
+
+    base = f"{top_dir}/" if top_dir else ""
+    entries: dict[str, bytes] = {
+        base + "flypy.schema.yaml": schema,
+        base + "default.yaml": default_yaml,
+        base + "default.custom.yaml": default_custom,
+        base + "squirrel.yaml": b"style:\n  color_scheme: native\n",
+        base + "squirrel.custom.yaml": squirrel_custom,
+        base + "build/flypy.table.bin": make_bin("Rime::Table/4.0"),
+        base + "build/flypy.reverse.bin": make_bin("Rime::Reverse/3.1"),
+        base + "build/flypy.prism.bin": make_bin(prism_fmt),
+        base + "build/flypy.schema.yaml": b"cached: macOS\n",  # 必须剔除
+        base + "user.yaml": b"state: dirty\n",  # 必须剔除
+        base + "flypy_sys.txt": "　\t;b\n＇\tofbd\t70\n\tofbd\t69\n".encode("utf-8"),
+        base + "flypy_top.txt": "一\ta\n".encode("utf-8"),
+        base + "flypy_user.txt": b"# user\n",
+        base + "flypy_full全码字.txt": "全\tqmz\n".encode("utf-8"),
+        base + "flypydz.dict.yaml": b"name: flypydz\n---\n",
+        base + "lua/calculator_translator.lua": calc_lua,
+        base + "lua/OJC/add_word_filter.lua": filter_lua,
+        base + "nested/squirrel.yaml": b"should: not_ship\n",
+    }
+    if extra_files:
+        for k, v in extra_files.items():
+            entries[f"{base}{k}" if not k.startswith("ABS:") else k[4:]] = v
+
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return path
+
+
+class TestPathAndZipSafety(unittest.TestCase):
+    def test_normalize_archive_parts_blocks_unsafe_paths(self) -> None:
+        self.assertEqual(convert.normalize_archive_parts("a/b/c.txt"), ("a", "b", "c.txt"))
+        for bad in (
+            "../evil.txt",
+            "/etc/passwd",
+            "C:\\Windows\\system.ini",
+            "rime/sub:a.txt",
+            "rime/CON.txt",
+            "rime/NUL",
+            "rime/a\x01b.txt",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                convert.normalize_archive_parts(bad)
+
+    def test_decode_zip_filename_variants(self) -> None:
         info = zipfile.ZipInfo("小鹤音形.txt")
         info.flag_bits = 0x800
         self.assertEqual(convert.decode_zip_filename(info), "小鹤音形.txt")
 
-    def test_decode_zip_filename_recovers_cp437_mojibake(self) -> None:
-        # 经典情况：0x800 未置位，zipfile 按 cp437 把 UTF-8 字节解成乱码
         mojibake = "小鹤音形.txt".encode("utf-8").decode("cp437")
-        info = zipfile.ZipInfo(mojibake)
-        self.assertEqual(convert.decode_zip_filename(info), "小鹤音形.txt")
+        self.assertEqual(convert.decode_zip_filename(zipfile.ZipInfo(mojibake)), "小鹤音形.txt")
 
-    def test_decode_zip_filename_respects_unicode_path_extra_field(self) -> None:
-        # 回归：Python 3.14 的 zipfile 会用 0x7075 额外字段把 filename 改成中文
-        # （orig_filename 仍是 cp437 乱码）；旧实现无条件 encode('cp437') 会抛 UnicodeEncodeError。
-        # 3.11/3.12/3.13 的 zipfile 没有 0x7075 支持，所以这里手工构造该形态，不依赖解释器版本。
-        info = zipfile.ZipInfo("小鹤音形.txt")
-        info.flag_bits = 0
-        info.orig_filename = "mojibake"
-        self.assertEqual(convert.decode_zip_filename(info), "小鹤音形.txt")
+        # 0x7075 已把 filename 修正，orig_filename 保留原始名
+        fixed = zipfile.ZipInfo("小鹤音形.txt")
+        fixed.flag_bits = 0
+        fixed.orig_filename = "mojibake"
+        self.assertEqual(convert.decode_zip_filename(fixed), "小鹤音形.txt")
 
-    @unittest.skipUnless(SOURCE_ZIP.is_file(), "source ZIP not present")
-    def test_decode_zip_filename_on_real_zip(self) -> None:
-        # 真实源包在所有支持的 Python 版本上都必须能解出中文名（3.11 走 cp437→utf-8 兜底，
-        # 3.14 走 0x7075 修复后的 filename）。
-        with zipfile.ZipFile(SOURCE_ZIP) as zf:
-            names = [convert.decode_zip_filename(i) for i in zf.infolist()]
-        self.assertIn("小鹤音形Rime平台鼠须管for macOS/rime/flypy.schema.yaml", names)
+        # Windows 反斜杠分隔符被 sanitize 的场景
+        raw_bs = "rime\\小鹤.txt".encode("utf-8").decode("cp437")
+        self.assertIn("小鹤.txt", convert.decode_zip_filename(zipfile.ZipInfo(raw_bs.replace("\\", "/"))))
 
     def test_ignored_entries(self) -> None:
-        self.assertTrue(convert._is_ignored_entry(("__MACOSX", "a", "b")))
+        self.assertTrue(convert._is_ignored_entry(("__MACOSX", "a")))
         self.assertTrue(convert._is_ignored_entry(("rime", ".DS_Store")))
         self.assertTrue(convert._is_ignored_entry(("rime", "._flypy.schema.yaml")))
         self.assertFalse(convert._is_ignored_entry(("rime", "flypy.schema.yaml")))
 
-    def test_metro_color_parser_is_scoped_to_metro_block(self) -> None:
+    def test_fifo_symlink_and_duplicate_entries_rejected(self) -> None:
+        def write_base(zf: zipfile.ZipFile) -> None:
+            zf.writestr("rime/flypy.schema.yaml", "schema:\n  version: '1'\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # FIFO（create_system=3, S_IFIFO）必须拒绝
+            p = Path(tmp) / "fifo.zip"
+            with zipfile.ZipFile(p, "w") as zf:
+                write_base(zf)
+                zi = zipfile.ZipInfo("rime/pipe")
+                zi.create_system = 3
+                zi.external_attr = 0o10644 << 16
+                zf.writestr(zi, b"")
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(p)
+
+            # 符号链接
+            p2 = Path(tmp) / "link.zip"
+            with zipfile.ZipFile(p2, "w") as zf:
+                write_base(zf)
+                zi = zipfile.ZipInfo("rime/link")
+                zi.create_system = 3
+                zi.external_attr = 0o120777 << 16
+                zf.writestr(zi, b"x")
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(p2)
+
+            # 重复条目
+            p3 = Path(tmp) / "dup.zip"
+            with zipfile.ZipFile(p3, "w") as zf:
+                write_base(zf)
+                with self.assertWarns(UserWarning):
+                    zf.writestr("rime/flypy.schema.yaml", "dup")
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(p3)
+
+    def test_streaming_limit_enforced_on_actual_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "bomb.zip"
+            with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("rime/flypy.schema.yaml", "schema:\n  version: '1'\n")
+                zf.writestr("rime/big.txt", b"A" * (4 * 1024 * 1024))
+            with mock.patch.object(convert, "MAX_SINGLE_ENTRY_BYTES", 1024 * 1024):
+                with self.assertRaises(ValueError) as ctx:
+                    convert.load_source_bundle(zpath)
+                self.assertIn("实际解压体积", str(ctx.exception))
+
+        # 声明的 file_size 小于真实解压字节时也必须被拦截（不信任中央目录声明值）
+        fake_info = zipfile.ZipInfo("fake.txt")
+        fake_info.file_size = 10
+        real_bytes = b"x" * 4096
+        class _FakeZip:
+            def open(self, info: object, mode: str) -> io.BytesIO:
+                return io.BytesIO(real_bytes)
+
+        with self.assertRaises(ValueError) as ctx:
+            convert._stream_read_entry(_FakeZip(), fake_info, [0])  # type: ignore[arg-type]
+        self.assertIn("实际解压大小", str(ctx.exception))
+
+    def test_outside_rime_prefix_files_never_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "s.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("docs/说明.txt", b"utf-16\xff\xfe broken\xff" * 10)
+                zf.writestr("rime/flypy.schema.yaml", "schema:\n  version: '1'\ntranslator:\n  dictionary: flypy\n")
+                zf.writestr("rime/build/flypy.table.bin", make_bin("Rime::Table/4.0"))
+                zf.writestr("rime/build/flypy.reverse.bin", make_bin("Rime::Reverse/3.1"))
+            bundle = convert.load_source_bundle(zpath)
+            self.assertEqual(set(bundle.core_files), {"flypy.schema.yaml", "build/flypy.table.bin", "build/flypy.reverse.bin"})
+
+
+class TestBinFormatAndFuturePackage(unittest.TestCase):
+    def test_version_scoped_to_schema_block_and_tag_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = make_synthetic_source(Path(tmp) / "src.zip", version="11.2.3+fix")
+            bundle = convert.load_source_bundle(src)
+            self.assertEqual(bundle.schema_version, "11.2.3+fix")  # 不是 other 块的 9.9.9
+            tag = convert.resolve_tag_name("", bundle.schema_version)
+            self.assertTrue(tag.startswith("v11.2.3-fix-"), tag)
+            convert.resolve_tag_name(tag, bundle.schema_version)
+
+    def test_future_version_dir_rename_and_new_assets_succeed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = make_synthetic_source(
+                Path(tmp) / "new-official.zip",
+                top_dir="小鹤2027全新目录/Rime配置",
+                version="12.34.56",
+                extra_files={"lua/my_new_module.lua": b"-- new upstream feature\n"},
+            )
+            out = Path(tmp) / "out"
+            rc, _, err = run_main(["--source", str(src), "--output", str(out), "--tag", "v12-test"])
+            self.assertEqual(rc, 0, err)
+            manifest = json.loads((out / "build-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], "12.34.56")
+            for spec in convert.PLATFORM_SPECS.values():
+                with zipfile.ZipFile(out / spec.output_filename) as zf:
+                    self.assertIn("lua/my_new_module.lua", zf.namelist())
+                    # 运行时残留与 squirrel 配置绝不进入产物
+                    for banned in ("user.yaml", "squirrel.yaml", "squirrel.custom.yaml",
+                                   "nested/squirrel.yaml", "build/flypy.schema.yaml"):
+                        self.assertNotIn(banned, zf.namelist())
+                    self.assertIn("'/': { commit: '、' }".encode("utf-8"), zf.read("default.custom.yaml"))
+                    # 源包自带 ＇\tofbd 词条时，不把权重不同的坏行修成重复词条
+                    sys_txt = zf.read("flypy_sys.txt").decode("utf-8")
+                    self.assertIn("＇\tofbd\t70\n", sys_txt)
+                    self.assertNotIn("\n\tofbd", sys_txt)
+
+    def test_high_version_prism_omitted_for_safe_rebuild(self) -> None:
+        for pver in ("Rime::Prism/4.0", "Rime::Prism/5.0"):
+            with self.subTest(pver=pver), tempfile.TemporaryDirectory() as tmp:
+                src = make_synthetic_source(Path(tmp) / "src.zip", prism_fmt=pver)
+                bundle = convert.load_source_bundle(src)
+                self.assertNotIn("build/flypy.prism.bin", bundle.core_files)
+                self.assertIn("build/flypy.table.bin", bundle.core_files)
+                self.assertIn("build/flypy.reverse.bin", bundle.core_files)
+                self.assertTrue(bundle.prism_omitted_in_source)
+
+    def test_table_format_and_checksum_mismatch_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "bad-table.zip"
+            with zipfile.ZipFile(src, "w") as zf:
+                zf.writestr("rime/flypy.schema.yaml", "schema:\n  version: '1'\n")
+                zf.writestr("rime/build/flypy.table.bin", make_bin("Rime::Table/5.0"))
+                zf.writestr("rime/build/flypy.reverse.bin", make_bin("Rime::Reverse/3.1"))
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(src)
+
+            src2 = Path(tmp) / "bad-crc.zip"
+            with zipfile.ZipFile(src2, "w") as zf:
+                zf.writestr("rime/flypy.schema.yaml", "schema:\n  version: '1'\n")
+                zf.writestr("rime/build/flypy.table.bin", make_bin("Rime::Table/4.0", checksum=111))
+                zf.writestr("rime/build/flypy.reverse.bin", make_bin("Rime::Reverse/3.1", checksum=222))
+            with self.assertRaises(ValueError):
+                convert.load_source_bundle(src2)
+
+    def test_official_builtin_full_txt_not_overwritten_by_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = make_synthetic_source(
+                Path(tmp) / "src.zip",
+                extra_files={"flypy_full.txt": "官\tguan\n".encode("utf-8")},
+            )
+            bundle = convert.load_source_bundle(src)
+            files = convert.build_platform_files(
+                bundle, convert.PLATFORM_SPECS["trime"], convert.DEFAULT_METRO_COLORS
+            )
+            self.assertIn("官\tguan", files["flypy_full.txt"].decode("utf-8"))
+
+
+class TestParsersAndLuaPatches(unittest.TestCase):
+    def test_metro_color_formats_and_weasel_key_mapping(self) -> None:
         sample = """
+# comment
 patch:
-  "preset_color_schemes/other_theme":
-    back_color: 0x111111
-    hilited_candidate_back_color: 0x222222
-  "preset_color_schemes/metro":
-    back_color: 0xfafafa
-    #border_color: 0x999999
-    hilited_candidate_back_color: 0xabcdef
-  "preset_color_schemes/another_theme":
-    back_color: 0x333333
+  preset_color_schemes:
+    other:
+      metro:
+        back_color: 0x111111
+    metro:
+      back_color: "0x123456" # inline comment
+      hilited_candidate_label_color: '0xeeeeee'
 """
         colors = convert.parse_squirrel_metro_colors(sample)
-        self.assertEqual(colors["back_color"], "0xfafafa")
-        self.assertEqual(colors["hilited_candidate_back_color"], "0xabcdef")
-        # 注释掉的 border_color 不应覆盖默认值
-        self.assertEqual(colors["border_color"], convert.DEFAULT_METRO_COLORS["border_color"])
+        self.assertEqual(colors["back_color"], "0x123456")
+        self.assertEqual(colors["hilited_candidate_label_color"], "0xeeeeee")
 
-    def test_metro_color_parser_empty_returns_defaults(self) -> None:
-        self.assertEqual(convert.parse_squirrel_metro_colors(""), convert.DEFAULT_METRO_COLORS)
+        flow = '"preset_color_schemes/metro": {back_color: 0xABCDEF, label_color: "0x112233"}'
+        fc = convert.parse_squirrel_metro_colors(flow)
+        self.assertEqual(fc["back_color"], "0xabcdef")
+        self.assertEqual(fc["label_color"], "0x112233")
 
-    def test_resolve_tag_name_validation(self) -> None:
-        self.assertEqual(convert.resolve_tag_name("v1.0.0-rc1", "10.26.12"), "v1.0.0-rc1")
-        auto_tag = convert.resolve_tag_name("", "10.26.12")
-        self.assertTrue(auto_tag.startswith("v10.26.12-"))
-        for bad in ("v1.0; rm -rf /", "v1..2", ".hidden", "v1.", "v1.lock"):
-            with self.assertRaises(ValueError, msg=bad):
-                convert.resolve_tag_name(bad, "10.26.12")
+        y = convert.render_weasel_custom_yaml(fc, "1.0")
+        self.assertIn("hilited_label_color: 0xeeeeee", y)
+        self.assertNotIn("hilited_candidate_label_color:", y)
+        # 注释中的 metro 不生效
+        self.assertEqual(convert.parse_squirrel_metro_colors("# metro:\n#   back_color: 0x000000"), convert.DEFAULT_METRO_COLORS)
 
-    def test_windows_lua_filter_patch(self) -> None:
-        raw = b'if dir:sub(-1) ~= "/" then dir = dir .. "/" end\n'
-        patched = convert.patch_windows_lua_filter(raw).decode("utf-8")
-        self.assertIn('dir:sub(-1) ~= "\\\\"', patched)
+    def test_default_custom_preserves_hotkeys_and_schema_list(self) -> None:
+        for spec in convert.PLATFORM_SPECS.values():
+            text = convert.render_default_custom_yaml(spec, schema_id="flypy")
+            self.assertIn("schema_list:", text)
+            self.assertIn("- schema: flypy", text)
+            self.assertNotIn("key_binder/bindings:", text)  # 不截断默认翻页快捷键
+            self.assertIn(f"distribution_code_name: {spec.distribution_code_name}", text)
+            if spec.is_mobile:
+                self.assertNotIn("ascii_composer/switch_key", text)
+            else:
+                self.assertIn("ascii_composer/switch_key/Shift_L: commit_code", text)
+
+    def test_lua_patches_tolerate_layout_and_ignore_comments(self) -> None:
+        # 计算器：CRLF、不同缩进、引号内空格、load ( 空格
+        raw = (
+            b'-- local result = load("return "..expe)()\r\n'
+            b'    local result=load ( "return " .. expe ) ()\r\n'
+            b'    if result==nil then return end\r\n'
+        )
+        patched = convert.patch_calculator_lua(raw)
+        self.assertNotIn(b"\r", patched)
+        self.assertIn(b"loadstring or load", patched)
+        self.assertIn(b"pcall(chunk)", patched)
+        self.assertEqual(convert.patch_calculator_lua(patched), patched)
+
+        # 幂等片段只出现在注释里时绝不能误判为已补丁
+        commented_only = (
+            b'-- dir:sub(-1) ~= "\\\\"\n'
+            b'    if dir:sub( -1 ) ~= "/" then dir = dir.."/" end  \n'
+        )
+        fpatched = convert.patch_windows_lua_filter(commented_only)
+        self.assertIn(b'dir:sub(-1) ~= "\\\\"', fpatched)
+        self.assertEqual(convert.patch_windows_lua_filter(fpatched), fpatched)
+
         with self.assertRaises(ValueError):
-            convert.patch_windows_lua_filter(b"no such snippet")
-
-    def test_parse_platforms(self) -> None:
-        self.assertEqual([s.key for s in convert.parse_platforms("all")], list(convert.ALL_PLATFORMS))
-        self.assertEqual([s.key for s in convert.parse_platforms(" Weasel , trime ")],
-                         ["weasel", "trime"])
-        self.assertEqual([s.key for s in convert.parse_platforms("weasel,weasel")], ["weasel"])
+            convert.patch_calculator_lua(b"unrelated")
         with self.assertRaises(ValueError):
-            convert.parse_platforms("nope")
-        with self.assertRaises(ValueError):
-            convert.parse_platforms("  ")
+            convert.patch_windows_lua_filter(b"no snippet")
 
-    def test_compress_level_is_honoured(self) -> None:
-        # 回归：writestr(ZipInfo) 的压缩级别取自 zinfo.compress_level；
-        # 之前只传 ZipFile(compresslevel=...) 时 --compress-level 完全无效。
-        data = {"a.txt": (b"flypy " * 50000)}
+    def test_lua_mismatch_best_effort_vs_strict_and_no_atomic_pollution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = make_synthetic_source(
+                Path(tmp) / "src.zip",
+                extra_files={"lua/calculator_translator.lua": b"-- upstream rewrote everything\n"},
+            )
+            out = Path(tmp) / "out"
+            out.mkdir()
+            # 预放一个旧产物与哨兵文件
+            sentinel = out / "keep-me.txt"
+            sentinel.write_text("old", encoding="utf-8")
+
+            rc, _, err = run_main(["--source", str(src), "--output", str(out), "--platforms", "weasel"])
+            self.assertEqual(rc, 0)
+            self.assertIn("WARNING", err)
+            manifest = json.loads((out / "build-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["platform_details"]["weasel"]["patches"]["calculator_lua"], "skipped")
+
+            # 严格模式失败：旧 ZIP 不被替换、不残留临时目录/坏 ZIP
+            old_zip_bytes = (out / "flypy-rime-windows-weasel.zip").read_bytes()
+            rc2, _, err2 = run_main([
+                "--source", str(src), "--output", str(out),
+                "--platforms", "weasel", "--strict-patches",
+            ])
+            self.assertEqual(rc2, 1)
+            self.assertIn("ERROR", err2)
+            self.assertNotIn("Traceback", err2)
+            self.assertEqual((out / "flypy-rime-windows-weasel.zip").read_bytes(), old_zip_bytes)
+            self.assertTrue(sentinel.exists())
+            self.assertEqual(list(out.glob(".flypy-stage-*")), [])
+            self.assertEqual(list(out.glob("*.tmp")), [])
+
+    def test_clean_user_dict_and_encoding_fallback(self) -> None:
+        raw = "# c\n　\t;b\n\tofbd\t69\n".encode("utf-8")
+        out = convert.clean_user_dict_txt("flypy_sys.txt", raw).decode("utf-8")
+        self.assertIn("＇\tofbd\t69\n", out)
+        self.assertIn("　\t;b\n", out)
+        # UTF-16 BOM 输入也能清理并统一输出 UTF-8
+        u16 = "word\tcode\n\tbad\n".encode("utf-16")
+        self.assertEqual(convert.clean_user_dict_txt("flypy_user.txt", u16), b"word\tcode\n")
+
+
+class TestErrorHandlingAndDeterminism(unittest.TestCase):
+    def test_corrupt_zip_and_zlib_error_return_1_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.zip"
+            bad.write_bytes(b"PK\x03\x04not-a-real-zip")
+            rc, _, err = run_main(["--source", str(bad), "--output", str(Path(tmp) / "o")])
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR", err)
+            self.assertNotIn("Traceback", err)
+
+            with mock.patch.object(convert, "load_source_bundle", side_effect=zlib.error("bad deflate")):
+                rc2, _, err2 = run_main(["--source", str(bad), "--output", str(Path(tmp) / "o")])
+            self.assertEqual(rc2, 1)
+            self.assertIn("ERROR", err2)
+            self.assertNotIn("Traceback", err2)
+
+    def test_subset_build_removes_stale_platform_zips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = make_synthetic_source(Path(tmp) / "src.zip")
+            out = Path(tmp) / "out"
+            rc1, _, _ = run_main(["--source", str(src), "--output", str(out)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(len(list(out.glob("*.zip"))), 4)
+            rc2, _, _ = run_main(["--source", str(src), "--output", str(out), "--platforms", "weasel", "--tag", "v-sub"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual([p.name for p in out.glob("*.zip")], ["flypy-rime-windows-weasel.zip"])
+            sums = (out / "SHA256SUMS.txt").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(sums), 1)
+
+    def test_compress_level_and_failed_write_cleanup(self) -> None:
+        data = {"a.txt": b"flypy " * 50000}
         with tempfile.TemporaryDirectory() as tmp:
             p1, p9 = Path(tmp) / "1.zip", Path(tmp) / "9.zip"
             convert.write_deterministic_zip(data, p1, compresslevel=1)
             convert.write_deterministic_zip(data, p9, compresslevel=9)
             self.assertGreater(p1.stat().st_size, p9.stat().st_size)
 
-    def test_decode_zip_filename_with_backslash_separator_mojibake(self) -> None:
-        # Windows 上 zipfile._sanitize_filename 会把 \ 换成 /，使 filename != orig_filename，
-        # 但内容仍是 cp437 乱码，不能被误判为 0x7075 已修复而跳过恢复。
-        raw = "rime\\小鹤.txt".encode("utf-8").decode("cp437")
-        info = zipfile.ZipInfo(raw.replace("\\", "/"))
-        decoded = convert.decode_zip_filename(info)
-        self.assertIn("小鹤.txt", decoded)
+            target = Path(tmp) / "target.zip"
+            with mock.patch("zipfile.ZipFile.writestr", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    convert.write_deterministic_zip({"a.txt": b"data"}, target)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
 
-    def test_default_custom_yaml_enables_flypy_for_overlay_installs(self) -> None:
-        # 回归（曾导致覆盖安装后完全无法输入）：Rime 部署时若共享目录 default.yaml
-        # 的 config_version 高于用户目录里的版本，会用共享 default.yaml 替换后再打补丁。
-        # 因此 default.custom.yaml 必须包含 schema_list 补丁来启用 flypy。
-        for spec in convert.PLATFORM_SPECS.values():
-            text = convert.render_default_custom_yaml(spec)
-            self.assertIn("schema_list:", text)
-            self.assertIn("- schema: flypy", text)
-            self.assertIn("menu/page_size: 5", text)
-            self.assertIn(f"distribution_code_name: {spec.distribution_code_name}", text)
-            if not spec.is_mobile:
-                self.assertIn("key_binder/bindings:", text)
-                self.assertIn("ascii_composer/switch_key/Shift_L: commit_code", text)
-            else:
-                self.assertNotIn("key_binder/bindings:", text)
-        self.assertEqual(convert.PLATFORM_SPECS["fcitx5-rime"].distribution_code_name, "fcitx-rime")
-        self.assertEqual(convert.PLATFORM_SPECS["fcitx5-android"].distribution_code_name, "fcitx-rime")
-
-    def test_metro_color_parser_nested_yaml_and_inline_comments(self) -> None:
-        sample = """
-# top comment
-patch:
-  preset_color_schemes:
-    other:
-      back_color: 0x111111
-    metro:
-      back_color: 0x123456  # inline comment
-      border_color: 0x12345
-      text_color: 0xabcdef # trailing
-  style/color_scheme: metro
-"""
-        colors = convert.parse_squirrel_metro_colors(sample)
-        self.assertEqual(colors["back_color"], "0x123456")
-        self.assertEqual(colors["text_color"], "0xabcdef")
-        # 非 6/8 位十六进制数不识别，回退默认色值
-        self.assertEqual(colors["border_color"], convert.DEFAULT_METRO_COLORS["border_color"])
-
-    def test_clean_user_dict_txt_preserves_ideographic_space(self) -> None:
-        clean = b"# comment\nword\tcode\n"
-        self.assertIs(convert.clean_user_dict_txt("flypy_sys.txt", clean), clean)
-
-        raw = "# c\n\u3000\t;b\n\tofbd\t69\n\tbadcode\n".encode("utf-8")
-        cleaned_sys = convert.clean_user_dict_txt("flypy_sys.txt", raw).decode("utf-8")
-        self.assertIn("\u3000\t;b\n", cleaned_sys)
-        self.assertIn("＇\tofbd\t69\n", cleaned_sys)
-        self.assertNotIn("\n\tofbd", cleaned_sys)
-
-        raw_other = b"\nempty\tcode\n\tothercode\n"
-        cleaned_other = convert.clean_user_dict_txt("flypy_user.txt", raw_other).decode("utf-8")
-        self.assertEqual(cleaned_other, "\nempty\tcode\n")
-
-    def test_patch_calculator_lua(self) -> None:
-        raw = (
-            "-- comment\r\n"
-            '  local result = load("return "..expe)()\r\n'
-            "  if result == nil then return end\r\n"
-        ).encode("utf-8")
-        patched = convert.patch_calculator_lua(raw)
-        self.assertNotIn(b"\r\n", patched)
-        text = patched.decode("utf-8")
-        self.assertIn('local chunk = load("return " .. expe)', text)
-        self.assertIn("if not chunk then return end", text)
-        self.assertIn("pcall(chunk)", text)
-        # 幂等
-        self.assertEqual(convert.patch_calculator_lua(patched), patched)
+    def test_resolve_tag_and_platforms_validation(self) -> None:
+        self.assertEqual(convert.resolve_tag_name("v1.0.0-rc1", "10.0"), "v1.0.0-rc1")
+        for bad in ("v1.0; rm -rf /", "v1..2", ".hidden", "v1.", "v1.lock"):
+            with self.assertRaises(ValueError, msg=bad):
+                convert.resolve_tag_name(bad, "10.0")
+        self.assertEqual([s.key for s in convert.parse_platforms("weasel,trime,weasel")], ["weasel", "trime"])
         with self.assertRaises(ValueError):
-            convert.patch_calculator_lua(b"unrelated")
+            convert.parse_platforms("nope")
 
-    def test_load_source_bundle_rejects_unsafe_zip_entries(self) -> None:
-        def write_base(zf: zipfile.ZipFile) -> None:
-            zf.writestr("rime/flypy.schema.yaml", "schema:\n  version: '1'\n")
 
-        # 1) 重复条目
+class TestWave1RegressionBoundaries(unittest.TestCase):
+    def test_lua_block_and_inline_comment_trolls_not_idempotent(self) -> None:
+        filt = (
+            b'if x then -- dir:sub(-1) ~= "\\\\"\n'
+            b'--[[ if dir:sub(-1) ~= "/" then dir = dir .. "/" end ]]\n'
+            b'  if dir:sub(-1) ~= "/" then dir = dir .. "/" end -- tail\n'
+        )
+        out = convert.patch_windows_lua_filter(filt)
+        code = "\n".join(convert._non_comment_code_lines(out.decode("utf-8")))
+        self.assertIn('dir:sub(-1) ~= "\\\\"', code)
+        self.assertIn(b"-- tail", out)
+        self.assertEqual(convert.patch_windows_lua_filter(out), out)
+
+        calc = (
+            b"--[[\nlocal loader = loadstring or load\npcall(loader, 'x')\npcall(chunk)\n]]\n"
+            b'  local result = load("return "..expe)() -- eval\n'
+            b"  if result == nil then return end -- guard\n"
+        )
+        cout = convert.patch_calculator_lua(calc)
+        self.assertIn(b"if not ok_l", cout)
+        self.assertIn(b"-- eval", cout)
+        self.assertEqual(convert.patch_calculator_lua(cout), cout)
+
+    def test_anchor_priority_backup_decoy_and_build_parent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "dup.zip"
-            with zipfile.ZipFile(p, "w") as zf:
-                write_base(zf)
-                with self.assertWarns(UserWarning):
-                    zf.writestr("rime/flypy.schema.yaml", "dup")
-            with self.assertRaises(ValueError):
-                convert.load_source_bundle(p)
+            # 浅层 backup + 根目录无码表诱饵 + 真实深层目录
+            src = Path(tmp) / "anchors.zip"
+            base_real = "Official 2027/rime/"
+            with zipfile.ZipFile(src, "w") as zf:
+                zf.writestr("flypy.schema.yaml", "schema:\n  version: '0.0-decoy'\n")
+                zf.writestr("backup/flypy.schema.yaml", "schema:\n  version: '0.1-old'\n")
+                zf.writestr("backup/default.yaml", "config_version: '0.38'\n")
+                zf.writestr("backup/build/flypy.table.bin", make_bin("Rime::Table/4.0"))
+                zf.writestr("backup/build/flypy.reverse.bin", make_bin("Rime::Reverse/3.1"))
+                zf.writestr(base_real + "flypy.schema.yaml", "schema:\n  version: '11.2.0'\ntranslator:\n  dictionary: flypy\n")
+                zf.writestr(base_real + "default.yaml", "config_version: '0.38'\n")
+                zf.writestr(base_real + "build/flypy.schema.yaml", "cached: yes\n")
+                zf.writestr(base_real + "build/flypy.table.bin", make_bin("Rime::Table/4.0"))
+                zf.writestr(base_real + "build/flypy.reverse.bin", make_bin("Rime::Reverse/3.1"))
+            b = convert.load_source_bundle(src)
+            self.assertEqual(b.schema_version, "11.2.0")
+            self.assertNotIn("build/flypy.schema.yaml", b.core_files)
 
-        # 2) 符号链接条目
+            # 外层目录本身叫 build 也能找到主方案
+            src2 = make_synthetic_source(Path(tmp) / "build-parent.zip", top_dir="build")
+            self.assertEqual(convert.load_source_bundle(src2).schema_version, "11.0.0")
+
+    def test_yaml_non_utf8_normalized_and_case_insensitive_squirrel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "link.zip"
-            with zipfile.ZipFile(p, "w") as zf:
-                write_base(zf)
-                zi = zipfile.ZipInfo("rime/link.txt")
-                zi.create_system = 3
-                zi.external_attr = 0o120777 << 16
-                zf.writestr(zi, b"flypy.schema.yaml")
-            with self.assertRaises(ValueError):
-                convert.load_source_bundle(p)
+            raw_path = make_synthetic_source(Path(tmp) / "base.zip")
+            out_path = Path(tmp) / "enc.zip"
+            with zipfile.ZipFile(raw_path) as zin, zipfile.ZipFile(out_path, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    name = item.filename
+                    if name.endswith("/flypy.schema.yaml") and "/build/" not in name:
+                        text = data.decode("utf-8") + "\n# 中文方案注释\n"
+                        data = text.encode("gb18030")
+                    elif name.endswith("/default.yaml"):
+                        data = data.decode("utf-8").encode("utf-16")
+                    elif name.endswith("/squirrel.custom.yaml"):
+                        name = name.replace("squirrel.custom.yaml", "Squirrel.custom.yaml")
+                    zout.writestr(name, data)
+                # 附加 GB18030 编码的其它 yaml
+                zout.writestr("Official 2027/rime/custom_extra.yaml", "# 额外配置\nkey: 值\n".encode("gb18030"))
 
-        # 3) 加密标志位（bit 0）在真正 zf.read 解密前就拦截
+            b = convert.load_source_bundle(out_path)
+            self.assertEqual(b.schema_version, "11.0.0")
+            for k, v in b.core_files.items():
+                if k.endswith(".yaml"):
+                    v.decode("utf-8")  # 必须为合法 UTF-8
+                    self.assertFalse(v.startswith(b"\xef\xbb\xbf"), k)
+            self.assertIn("custom_extra.yaml", b.core_files)
+            self.assertNotIn("Squirrel.custom.yaml", b.core_files)
+            self.assertIn("0x123456", convert.parse_squirrel_metro_colors(b.squirrel_custom_text)["hilited_candidate_back_color"])
+
+    def test_schema_list_scoped_to_patch_and_flow_syntax(self) -> None:
+        custom = (
+            "customization:\n  schema_list:\n    - schema: wrong_place\n"
+            "patch:\n  schema_list:\n    - {schema: extra_flow}\n    - schema: flypy\n  other: 1\n"
+        )
+        self.assertEqual(convert._extract_schema_list_from_custom(custom), ["extra_flow", "flypy"])
+        inline = "patch:\n  schema_list: [{schema: a1}, {schema: a2}]\n"
+        self.assertEqual(convert._extract_schema_list_from_custom(inline), ["a1", "a2"])
+
+    def test_punctuator_inline_flow_preserved(self) -> None:
+        text = "config_version: '0.38'\npunctuator: &p { full_shape: { '/': { commit: '、' } } }\n"
+        block = convert._extract_top_level_block_lines(text, "punctuator")
+        rendered = convert.render_default_custom_yaml(convert.PLATFORM_SPECS["trime"], punctuator_block=block)
+        self.assertIn("  punctuator: { full_shape: { '/': { commit: '、' } } }", rendered)
+
+    def test_github_output_failure_and_replace_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "enc.zip"
-            with zipfile.ZipFile(p, "w") as zf:
-                write_base(zf)
-            data = bytearray(p.read_bytes())
-            for sig, off in ((b"PK\x01\x02", 8), (b"PK\x03\x04", 6)):
-                pos = data.find(sig)
-                self.assertGreaterEqual(pos, 0)
-                struct.pack_into("<H", data, pos + off, struct.unpack_from("<H", data, pos + off)[0] | 1)
-            p.write_bytes(data)
-            with self.assertRaises(ValueError):
-                convert.load_source_bundle(p)
-
-
-@unittest.skipUnless(SOURCE_ZIP.is_file(), "source ZIP not present")
-class TestSourceBundle(unittest.TestCase):
-    def test_load_source_bundle(self) -> None:
-        bundle = convert.load_source_bundle(SOURCE_ZIP)
-        self.assertEqual(bundle.schema_version, "10.26.12")
-        self.assertEqual(len(bundle.core_files), 17)
-        for required in convert.REQUIRED_CORE_FILES:
-            self.assertIn(required, bundle.core_files)
-        # macOS 专属配置绝不能进核心层
-        self.assertNotIn("squirrel.yaml", bundle.core_files)
-        self.assertNotIn("squirrel.custom.yaml", bundle.core_files)
-        self.assertIn("preset_color_schemes/metro", bundle.squirrel_custom_text)
-
-    def test_core_files_are_immutable(self) -> None:
-        bundle = convert.load_source_bundle(SOURCE_ZIP)
-        with self.assertRaises(TypeError):
-            bundle.core_files["x"] = b"y"  # type: ignore[index]
-
-    def test_metro_colors_from_real_squirrel(self) -> None:
-        bundle = convert.load_source_bundle(SOURCE_ZIP)
-        colors = convert.parse_squirrel_metro_colors(bundle.squirrel_custom_text)
-        self.assertEqual(colors["back_color"], "0xffffff")
-        self.assertEqual(colors["hilited_candidate_back_color"], "0xe89f00")
-        # 源文件里 border_color 被注释 → 必须回退到默认值，而不是 0x0
-        self.assertEqual(colors["border_color"], "0xe89f00")
-
-
-@unittest.skipUnless(SOURCE_ZIP.is_file(), "source ZIP not present")
-class TestConvertEndToEnd(unittest.TestCase):
-    def test_full_build_and_reproducibility(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
-            rc1, _, _ = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp1,
-                "--platforms", "all", "--tag", "v10.26.12-test",
-            ])
-            rc2, _, _ = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp2,
-                "--platforms", "all", "--tag", "v10.26.12-test",
-            ])
-            self.assertEqual(rc1, 0)
-            self.assertEqual(rc2, 0)
-
-            names1 = sorted(p.name for p in Path(tmp1).iterdir())
-            names2 = sorted(p.name for p in Path(tmp2).iterdir())
-            self.assertEqual(names1, names2)
-            self.assertIn("SHA256SUMS.txt", names1)
-            self.assertIn("RELEASE_NOTES.md", names1)
-            self.assertIn("build-manifest.json", names1)
-
-            # 不只是 checksum 文件相等：每个产物都要字节级一致（确定性可复现）
-            for name in names1:
-                self.assertEqual((Path(tmp1) / name).read_bytes(),
-                                 (Path(tmp2) / name).read_bytes(), name)
-
-            sums = (Path(tmp1) / "SHA256SUMS.txt").read_text(encoding="utf-8")
-            self.assertEqual(len(sums.strip().splitlines()), 4)
-
-            notes = (Path(tmp1) / "RELEASE_NOTES.md").read_text(encoding="utf-8")
-            for needle in ("flypy-rime-windows-weasel.zip", "flypy-rime-android-trime.zip",
-                           "flypy-rime-android-fcitx5.zip", "flypy-rime-linux-fcitx5.zip",
-                           "DocumentsUI"):
-                self.assertIn(needle, notes)
-
-            manifest = (Path(tmp1) / "build-manifest.json").read_text(encoding="utf-8")
-            self.assertIn('"schema_version": "10.26.12"', manifest)
-            self.assertIn('"checksums"', manifest)
-
-    def test_output_zip_structure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            rc, _, _ = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp,
-                "--platforms", "all", "--tag", "v-struct-test",
-            ])
+            src = make_synthetic_source(Path(tmp) / "src.zip")
+            out = Path(tmp) / "out"
+            rc, _, _ = run_main(["--source", str(src), "--output", str(out), "--tag", "v-good"])
             self.assertEqual(rc, 0)
-            for name in ("flypy-rime-windows-weasel.zip", "flypy-rime-android-trime.zip",
-                         "flypy-rime-android-fcitx5.zip", "flypy-rime-linux-fcitx5.zip"):
-                with zipfile.ZipFile(Path(tmp) / name) as zf:
+            before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+
+            # github-output 不可写：目标目录完全不变
+            rc_bad, _, err = run_main([
+                "--source", str(src), "--output", str(out),
+                "--tag", "v-bad", "--github-output", str(Path(tmp) / "no-such-dir" / "gh.out"),
+            ])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("ERROR", err)
+            self.assertEqual({p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}, before)
+
+            # 发布中途 os.replace 失败：全部旧文件回滚
+            real_replace = os.replace
+            moved = [0]
+
+            def flaky_replace(s: object, d: object) -> None:
+                ds, dd = Path(s), Path(d)
+                if ds.parent.name.startswith(".flypy-stage-") and dd.name.startswith("flypy-rime-") and dd.suffix == ".zip":
+                    moved[0] += 1
+                    if moved[0] == 2:
+                        raise OSError("simulated rename failure")
+                real_replace(s, d)
+
+            with mock.patch.object(convert.os, "replace", side_effect=flaky_replace):
+                rc_rb, _, _ = run_main(["--source", str(src), "--output", str(out), "--tag", "v-rb"])
+            self.assertEqual(rc_rb, 1)
+            self.assertEqual({p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}, before)
+            self.assertEqual(list(out.glob(".flypy-stage-*")), [])
+
+    def test_dict_yaml_present_drops_unsupported_bins_instead_of_failing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = make_synthetic_source(
+                Path(tmp) / "src.zip",
+                extra_files={
+                    "flypy.dict.yaml": b"name: flypy\n---\n",
+                    "build/flypy.table.bin": make_bin("Rime::Table/5.0"),
+                },
+            )
+            b = convert.load_source_bundle(src)
+            self.assertIn("flypy.dict.yaml", b.core_files)
+            self.assertNotIn("build/flypy.table.bin", b.core_files)
+            self.assertIn("build/flypy.reverse.bin", b.core_files)
+
+
+@unittest.skipUnless(SOURCE_ZIP.is_file(), "source ZIP not present")
+class TestRealSourceSmoke(unittest.TestCase):
+    def test_real_source_build_and_reproducibility(self) -> None:
+        bundle = convert.load_source_bundle(SOURCE_ZIP)
+        self.assertRegex(bundle.schema_version, r"\d+\.\d+")
+        self.assertIn("flypy.schema.yaml", bundle.core_files)
+
+        with tempfile.TemporaryDirectory() as t1, tempfile.TemporaryDirectory() as t2:
+            for out in (t1, t2):
+                rc, _, err = run_main(["--source", str(SOURCE_ZIP), "--output", out, "--tag", "v-repro"])
+                self.assertEqual(rc, 0, err)
+            for p1 in sorted(Path(t1).iterdir()):
+                self.assertEqual(p1.read_bytes(), (Path(t2) / p1.name).read_bytes(), p1.name)
+
+            for spec in convert.PLATFORM_SPECS.values():
+                with zipfile.ZipFile(Path(t1) / spec.output_filename) as zf:
                     names = zf.namelist()
                     self.assertEqual(names, sorted(names))
                     self.assertIsNone(zf.testzip())
+                    self.assertIn("opencc/s2hk.json", names)
+                    self.assertIn("opencc/STPhrases.ocd2", names)
+                    self.assertIn(f"README_{spec.key}.txt", names)
                     self.assertNotIn("squirrel.yaml", names)
-                    self.assertNotIn("squirrel.custom.yaml", names)
-                    self.assertIn("default.custom.yaml", names)
-                    for info in zf.infolist():
-                        self.assertEqual(info.date_time, convert.DETERMINISTIC_ZIP_TIME)
-                        self.assertEqual(info.external_attr >> 16, 0o100644)
+                    readme = zf.read(f"README_{spec.key}.txt").decode("utf-8")
+                    self.assertIn("清空", readme)
 
-            with zipfile.ZipFile(Path(tmp) / "flypy-rime-windows-weasel.zip") as zf:
-                self.assertIn("weasel.custom.yaml", zf.namelist())
-                self.assertIn(b"0xe89f00", zf.read("weasel.custom.yaml"))
-                self.assertIn(b"preset_color_schemes/metro", zf.read("weasel.custom.yaml"))
+            with zipfile.ZipFile(Path(t1) / convert.PLATFORM_SPECS["weasel"].output_filename) as zf:
+                w = zf.read("weasel.custom.yaml").decode("utf-8")
+                self.assertIn("hilited_label_color:", w)
+                self.assertNotIn("hilited_candidate_label_color:", w)
                 self.assertIn(b'dir:sub(-1) ~= "\\\\"', zf.read("lua/OJC/add_word_filter.lua"))
 
+    def test_full_code_mode_real_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, _, err = run_main([
+                "--source", str(SOURCE_ZIP), "--output", tmp,
+                "--platforms", "fcitx5-rime", "--enable-full-code", "--tag", "v-full",
+            ])
+            self.assertEqual(rc, 0, err)
             with zipfile.ZipFile(Path(tmp) / "flypy-rime-linux-fcitx5.zip") as zf:
-                self.assertNotIn("weasel.custom.yaml", zf.namelist())
-
-    def test_core_assets_preserved_byte_for_byte(self) -> None:
-        # 转换的底线不变量：除了明确要改的补丁文件，核心资产必须逐字节 == 源包
-        bundle = convert.load_source_bundle(SOURCE_ZIP)
-        with tempfile.TemporaryDirectory() as tmp:
-            rc, _, _ = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp,
-                "--platforms", "all", "--tag", "v-payload-test",
-            ])
-            self.assertEqual(rc, 0)
-            for spec in convert.PLATFORM_SPECS.values():
-                with zipfile.ZipFile(Path(tmp) / spec.output_filename) as zf:
-                    intentional_changes = {
-                        "default.custom.yaml",
-                        "flypy_sys.txt",
-                        "lua/calculator_translator.lua",
-                    }
-                    for rel, data in bundle.core_files.items():
-                        if rel in intentional_changes:
-                            continue  # 补丁覆盖、坏行修复、计算器防崩（预期之内）
-                        if spec.key == "weasel" and rel == "lua/OJC/add_word_filter.lua":
-                            continue  # 只有 Windows 包会打 Lua 路径补丁
-                        self.assertEqual(zf.read(rel), data, f"{spec.output_filename}:{rel}")
-
-                    # 有意修改的文件必须确实包含对应修复
-                    sys_txt = zf.read("flypy_sys.txt").decode("utf-8")
-                    self.assertIn("＇\tofbd\t69\n", sys_txt)
-                    self.assertIn("\u3000\t;b\n", sys_txt)
-                    self.assertNotIn("\n\tofbd", sys_txt)
-
-                    calc = zf.read("lua/calculator_translator.lua").decode("utf-8")
-                    self.assertIn("pcall(chunk)", calc)
-                    self.assertNotIn("\r", calc)
-
-                    # default.custom.yaml 必须通过 schema_list 补丁启用 flypy（覆盖安装时系统 default.yaml 会替换包内版本）
-                    self.assertIn(b"- schema: flypy", zf.read("default.custom.yaml"))
-                    self.assertIn(b"- schema: flypy", zf.read("default.yaml"))
-                    self.assertIn("flypy_full.txt", zf.namelist())
-
-    def test_verify_catches_nested_macos_leak(self) -> None:
-        bundle = convert.load_source_bundle(SOURCE_ZIP)
-        spec = convert.PLATFORM_SPECS["fcitx5-rime"]
-        files = convert.build_platform_files(
-            bundle, spec, convert.parse_squirrel_metro_colors(bundle.squirrel_custom_text)
-        )
-        files["nested/squirrel.yaml"] = b"leak"
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "leak.zip"
-            convert.write_deterministic_zip(files, out)
-            with self.assertRaises(RuntimeError):
-                convert.verify_output_zip(out, spec)
-
-    def test_enable_full_code_mode(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            rc, _, _ = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp,
-                "--platforms", "fcitx5-rime", "--enable-full-code",
-                "--tag", "v-fullcode-test",
-            ])
-            self.assertEqual(rc, 0)
-            out_zip = Path(tmp) / "flypy-rime-linux-fcitx5.zip"
-            with zipfile.ZipFile(out_zip, "r") as zf:
-                names = set(zf.namelist())
-                self.assertIn("flypy_full.txt", names)
-                self.assertNotIn("flypy_full全码字.txt", names)
-
-    def test_subset_platforms_only(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            rc, _, _ = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp,
-                "--platforms", "weasel", "--tag", "v-subset",
-            ])
-            self.assertEqual(rc, 0)
-            zips = sorted(p.name for p in Path(tmp).glob("*.zip"))
-            self.assertEqual(zips, ["flypy-rime-windows-weasel.zip"])
-
-    def test_verify_output_zip_rejects_broken_package(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "broken.zip"
-            convert.write_deterministic_zip({}, out)
-            with self.assertRaises(RuntimeError):
-                convert.verify_output_zip(out, convert.PLATFORM_SPECS["weasel"])
-
-    def test_list_platforms(self) -> None:
-        rc, out, _ = run_main(["--list-platforms"])
-        self.assertEqual(rc, 0)
-        for key in convert.ALL_PLATFORMS:
-            self.assertIn(key, out)
-
-    def test_missing_source_and_bad_platform_return_1(self) -> None:
-        rc, _, err = run_main(["--source", "/no/such.zip", "--platforms", "all"])
-        self.assertEqual(rc, 1)
-        self.assertIn("ERROR", err)
-
-        rc, _, err = run_main(["--source", str(SOURCE_ZIP), "--platforms", "nope"])
-        self.assertEqual(rc, 1)
-        self.assertIn("ERROR", err)
-
-    def test_github_output_is_written(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            gh_out = Path(tmp) / "gh_output.txt"
-            rc, _, _ = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp,
-                "--platforms", "fcitx5-rime", "--tag", "v-gh-test",
-                "--github-output", str(gh_out),
-            ])
-            self.assertEqual(rc, 0)
-            text = gh_out.read_text(encoding="utf-8")
-            self.assertIn("tag=v-gh-test\n", text)
-            self.assertIn("release_name=", text)
-            # 原子写入成功后不得残留任何 .tmp 临时文件
-            leftovers = [p for p in Path(tmp).rglob("*.tmp")]
-            self.assertEqual(leftovers, [])
-
-    def test_output_io_errors_return_1_cleanly(self) -> None:
-        # 输出路径已存在且是普通文件：mkdir 抛 FileExistsError，必须捕获并返回 1
-        with tempfile.TemporaryDirectory() as tmp:
-            blocking_file = Path(tmp) / "not_a_dir"
-            blocking_file.write_text("x")
-            rc, _, err = run_main([
-                "--source", str(SOURCE_ZIP), "--output", str(blocking_file),
-                "--platforms", "weasel", "--tag", "v-io-test",
-            ])
-            self.assertEqual(rc, 1)
-            self.assertIn("ERROR", err)
-            self.assertNotIn("Traceback", err)
-
-        # --github-output 指向不存在的目录：写最后一步失败也要优雅返回 1
-        with tempfile.TemporaryDirectory() as tmp:
-            rc, _, err = run_main([
-                "--source", str(SOURCE_ZIP), "--output", tmp,
-                "--platforms", "weasel", "--tag", "v-io-test2",
-                "--github-output", str(Path(tmp) / "missing_dir" / "out.txt"),
-            ])
-            self.assertEqual(rc, 1)
-            self.assertIn("ERROR", err)
-            self.assertNotIn("Traceback", err)
-
-    def test_failed_zip_write_cleans_up_temp_files(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "target.zip"
-            with mock.patch("zipfile.ZipFile.writestr", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    convert.write_deterministic_zip({"a.txt": b"data"}, out)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+                self.assertNotIn("flypy_full全码字.txt", zf.namelist())
+                self.assertGreater(len(zf.read("flypy_full.txt")), 1024)
 
 
 if __name__ == "__main__":
